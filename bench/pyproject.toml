@@ -1,0 +1,17 @@
+[project]
+name = "voice-transcript-bench"
+version = "0.1.0"
+description = "Pruefstand: Spracherkennungsmodelle auf eigenen deutschen Aufnahmen vergleichen"
+requires-python = ">=3.11"
+dependencies = [
+    "mlx-audio[stt]",
+    "mlx-whisper",
+    "jiwer",
+    "numpy",
+    "mistral-common[audio]>=1.13.1",
+    "mlx-lm>=0.32.2",
+]
+
+[tool.uv]
+# Kein Paket, nur Skripte — und eine eigene .venv, damit die App unberuehrt bleibt.
+package = false

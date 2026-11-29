@@ -1,0 +1,5 @@
+# Eigene Stimme bleibt lokal — nur die synthetischen Sets (smoke, robust) gehören ins Repo.
+testset/vorlesen/
+testset/alltag/
+# Messläufe sind maschinenabhängig und entstehen neu.
+results/

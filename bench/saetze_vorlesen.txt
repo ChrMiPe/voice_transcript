@@ -1,0 +1,33 @@
+# Vorlese-Set für den Modellvergleich. Eine Zeile = ein Satz = eine Aufnahme.
+# Zeilen mit # werden übersprungen. Zahlen stehen so da, wie ein gutes Transkript
+# sie schreiben würde — vorgelesen werden sie natürlich („drei Komma sieben“).
+#
+# Mischung: Prompts an eine KI (dein Alltag), Fachbegriffe aus dem Glossar,
+# Energie-Begriffe, die NICHT im Glossar stehen (zeigt, was ohne Hinweis passiert),
+# Zahlen und Termine, englische Einsprengsel, ein langer Absatz über 30 Sekunden
+# (Whispers Fenstergrenze) und drei sehr kurze Antworten (Halluzinationen bei
+# wenig Audio).
+Kannst du mir bitte eine kurze Zusammenfassung des Dokuments schreiben und die wichtigsten Punkte als Liste aufführen?
+Das Deployment auf Kubernetes ist fehlgeschlagen, weil die Migration des Datenbankschemas nicht idempotent war.
+Bitte prüf den Pull Request im Repository und gib mir Bescheid, ob die Continuous Integration grün ist.
+Der Bilanzkreis zeigt für den Lastgang im Oktober eine Abweichung von 3,7 Prozent.
+Wir müssen das Netzentgelt für 2026 neu berechnen und mit der Marktlokation abgleichen.
+Die Authentifizierung läuft über das Active Directory, die Autorisierung regeln wir in der Anwendung selbst.
+Schreib eine Mail an Frau Schneider, dass sich der Rollout auf den 15. Dezember verschiebt.
+Beim Monitoring sehen wir eine Latenz von 200 Millisekunden und einen Durchsatz von 1000 Anfragen pro Sekunde.
+Für die Observability brauchen wir Traces, Metriken und Logs an einer zentralen Stelle.
+Die Schnittstelle liefert die Messwerte im Viertelstundenraster, also 96 Werte pro Tag.
+Kannst du den Code so umbauen, dass die Funktion asynchron läuft und Fehler sauber geloggt werden?
+Der Redispatch-Abruf kam um 14:30 Uhr, die Regelenergie wurde aber erst um 15 Uhr aktiviert.
+Das Smart Meter Gateway sendet die Daten verschlüsselt an den Messstellenbetreiber.
+Erstelle mir bitte eine Tabelle mit drei Spalten: Maßnahme, Verantwortlicher und Termin.
+Ich hätte gern zwei Varianten, eine formelle für den Vorstand und eine lockere für das Team.
+Das Meeting ist am Dienstag, dem 8. Dezember, um 9 Uhr im Raum 304.
+Bitte übersetze den folgenden Absatz ins Englische und achte darauf, dass die Fachbegriffe erhalten bleiben.
+Die Wärmepumpe läuft mit einer Jahresarbeitszahl von 3,8, das Blockheizkraftwerk deckt die Spitzenlast.
+Unsere Hypothese ist, dass der Forecast mit dem Foundation Model besser abschneidet als das bisherige Verfahren.
+Lösch bitte die doppelten Einträge und sortier die Liste alphabetisch.
+Ich möchte, dass du dir das Konzept noch einmal genau anschaust. Erstens fehlt mir eine klare Abgrenzung, was im ersten Release enthalten ist und was nicht. Zweitens sollten wir die Risiken konkreter beschreiben, vor allem beim Datenschutz und bei der Anbindung an das Altsystem. Drittens wäre eine grobe Aufwandsschätzung hilfreich, damit wir im Steuerkreis über das Budget sprechen können.
+Okay, danke.
+Ja, genau so.
+Nein, das passt so nicht, mach es bitte kürzer.
