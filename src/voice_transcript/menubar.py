@@ -1,5 +1,6 @@
 import atexit
 import json
+import math
 import os
 import subprocess
 import sys
@@ -13,13 +14,18 @@ from AppKit import (
     NSAlertFirstButtonReturn,
     NSApplicationWillTerminateNotification,
     NSBezelBorder,
+    NSBezierPath,
     NSColor,
+    NSCompositingOperationClear,
+    NSCompositingOperationSourceAtop,
     NSFont,
     NSFontWeightRegular,
+    NSGraphicsContext,
     NSImage,
     NSImageSymbolConfiguration,
     NSMakeRect,
     NSMakeSize,
+    NSRectFillUsingOperation,
     NSScrollView,
     NSTextView,
     NSViewWidthSizable,
@@ -31,9 +37,13 @@ from voice_transcript.applog import log
 from voice_transcript.config import (
     GLOSSARY_FILE,
     HISTORY_FILE,
+    MLX_MODEL,
     MODEL_IDLE_CHOICES,
+    RECORDINGS_DIR,
     SHORTCUTS_FILE,
     UV_PATH,
+    WHISPER_MODEL,
+    keep_recordings,
     llm_enabled,
     load_settings,
     model_idle_timeout,
@@ -50,6 +60,7 @@ from voice_transcript.llm_server import (
 from voice_transcript.main import dictate, load_history, write_clipboard
 from voice_transcript.notify import notify
 from voice_transcript.panel import Panel, attach as attach_panel
+from voice_transcript.pill import ANIMATED as PILL_ANIMATED, Pill, format_done
 
 
 def _asset_path(name):
@@ -77,6 +88,57 @@ DICTATE_LABELS = {
     "transcribing": "Wird erkannt…",
     "processing": "Wird bereinigt…",
 }
+# Im Panel kuerzer: neben dem Pegel und der Dauer ist fuer „Aufnahme stoppen“ kein
+# Platz, und die rote Taste sagt schon, was gestoppt wird.
+PANEL_LABELS = {
+    "idle": "Diktieren",
+    "recording": "Stoppen",
+    "transcribing": "Wird erkannt …",
+    "processing": "Wird bereinigt …",
+}
+PILL_TITLES = {"transcribing": "Erkennt …", "processing": "Bereinigt …"}
+
+WOCHENTAGE = ("Mo.", "Di.", "Mi.", "Do.", "Fr.", "Sa.", "So.")
+MONATE = ("Jan.", "Feb.", "März", "Apr.", "Mai", "Juni", "Juli", "Aug.", "Sept.",
+          "Okt.", "Nov.", "Dez.")
+
+
+def day_label(tag, heute):
+    """„Heute“, „Gestern“ oder „Fr., 27. Nov.“ — ohne Locale, das im Bundle fehlt."""
+    if tag is None:
+        return ""
+    abstand = (heute - tag).days
+    if abstand == 0:
+        return "Heute"
+    if abstand == 1:
+        return "Gestern"
+    return f"{WOCHENTAGE[tag.weekday()]}, {tag.day}. {MONATE[tag.month - 1]}"
+
+
+def engine_name(engine):
+    if engine == "yap":
+        return "Apple Speech"
+    return "Whisper turbo" if "turbo" in WHISPER_MODEL else "Whisper"
+
+
+def llm_name(repo=MLX_MODEL):
+    """Kurzname fuers Panel: „gemma-4-e4b-it-4bit“ -> „Gemma 4“."""
+    teile = repo.split("/")[-1].split("-")
+    name = teile[0][:1].upper() + teile[0][1:]
+    if len(teile) > 1 and teile[1].isdigit():
+        name += f" {teile[1]}"
+    return name
+
+
+def _default_mic_name():
+    """Name des Standard-Mikrofons, oder None."""
+    try:
+        from AVFoundation import AVCaptureDevice, AVMediaTypeAudio
+
+        geraet = AVCaptureDevice.defaultDeviceWithMediaType_(AVMediaTypeAudio)
+        return str(geraet.localizedName()) if geraet is not None else None
+    except Exception:
+        return None
 
 # SF Symbols statt der gezeichneten 22px-PNGs: Vektoren, scharf in jeder Groesse.
 # Der Aufnahme-Zustand wird eingefaerbt — die PNGs enthielten zwar einen roten
@@ -89,11 +151,21 @@ SYMBOL_POINT_SIZE = 15
 _SYMBOL_SCALE_MEDIUM = 2  # NSImageSymbolScaleMedium
 
 
-def _symbol_image(name, colored):
-    """SF-Symbol als NSImage, oder None wenn das System es nicht kennt."""
+def _symbol_image(name, colored, color=None, variable=None):
+    """SF-Symbol als NSImage, oder None wenn das System es nicht kennt.
+
+    variable: 0..1 fuer Symbole mit variabler Farbe (waveform) — die Balken bis zu
+    diesem Anteil sind voll, der Rest blass. Daraus entsteht die Animation.
+    """
     if not hasattr(NSImage, "imageWithSystemSymbolName_accessibilityDescription_"):
         return None
-    image = NSImage.imageWithSystemSymbolName_accessibilityDescription_(name, None)
+    image = None
+    if variable is not None and hasattr(
+            NSImage, "imageWithSystemSymbolName_variableValue_accessibilityDescription_"):
+        image = NSImage.imageWithSystemSymbolName_variableValue_accessibilityDescription_(
+            name, variable, None)
+    if image is None:
+        image = NSImage.imageWithSystemSymbolName_accessibilityDescription_(name, None)
     if image is None:
         return None
 
@@ -105,10 +177,45 @@ def _symbol_image(name, colored):
         # uebersteht das Rot das monochrome Rendering der Menueleiste.
         config = config.configurationByApplyingConfiguration_(
             NSImageSymbolConfiguration.configurationWithHierarchicalColor_(
-                NSColor.systemRedColor()
+                color or NSColor.systemRedColor()
             )
         )
     return image.imageWithSymbolConfiguration_(config)
+
+
+def _attention_image():
+    """Mikrofon mit orangem Punkt: hier ist etwas zu tun.
+
+    Gezeichnet statt als Vorlage: ein Template verwirft jede Farbe, der Punkt waere
+    grau. Damit das Mikrofon trotzdem der Menueleiste folgt, malt der Handler es zur
+    Zeichenzeit in labelColor — der Handler laeuft mit der Darstellung der Leiste.
+    """
+    basis = _symbol_image("mic", False)
+    if basis is None:
+        return None
+    gross = basis.size()
+    breite = gross.width + 3
+
+    def zeichnen(_rect):
+        flaeche = NSMakeRect(0, 0, gross.width, gross.height)
+        basis.drawInRect_(flaeche)
+        NSColor.labelColor().set()
+        NSRectFillUsingOperation(flaeche, NSCompositingOperationSourceAtop)
+        mx, my = breite - 3.4, gross.height - 3.4
+        kontext = NSGraphicsContext.currentContext()
+        kontext.setCompositingOperation_(NSCompositingOperationClear)
+        NSBezierPath.bezierPathWithOvalInRect_(NSMakeRect(mx - 4, my - 4, 8, 8)).fill()
+        kontext.setCompositingOperation_(2)  # SourceOver
+        NSColor.systemOrangeColor().set()
+        NSBezierPath.bezierPathWithOvalInRect_(NSMakeRect(mx - 3, my - 3, 6, 6)).fill()
+        return True
+
+    try:
+        bild = NSImage.imageWithSize_flipped_drawingHandler_((breite, gross.height), False, zeichnen)
+        bild.setTemplate_(False)
+        return bild
+    except Exception:
+        return None
 
 
 # Einmal beim Import aufbauen; None-Werte fallen spaeter auf die PNGs zurueck.
@@ -116,6 +223,22 @@ SYMBOL_IMAGES = {
     state: _symbol_image(name, state in COLORED_STATES)
     for state, name in SYMBOLS.items()
 }
+
+# Animation des Icons, 12 Bilder pro Sekunde.
+ICON_FPS = 12
+# Aufnahme: das rote Mikrofon atmet (1,4 s, zwischen voll und 50 %).
+PULSE_FRAMES = [
+    _symbol_image("mic.fill", True,
+                  NSColor.systemRedColor().colorWithAlphaComponent_(0.75 + 0.25 * math.cos(2 * math.pi * i / 17)))
+    for i in range(17)
+]
+# Verarbeitung: die Balken der Wellenform leuchten nacheinander auf.
+WAVE_FRAMES = [_symbol_image("waveform", False, variable=v)
+               for v in (0.0, 0.25, 0.5, 0.75, 1.0, 1.0, 0.75, 0.5, 0.25)]
+for _bild in WAVE_FRAMES:
+    if _bild is not None:
+        _bild.setTemplate_(True)
+ATTENTION_IMAGE = _attention_image()
 
 # Wie oft die Status-Zeilen im Menü nachgezogen werden (Sekunden). Beide Checks
 # sind billig — PID-Datei lesen, Signal 0 senden, Socket-Existenz prüfen bzw.
@@ -261,6 +384,14 @@ class VoiceTranscriptApp(rumps.App):
         self._elapsed_timer = None
         self._cleaned_up = False
         self._terminate_observer = None
+        # Pille (entsteht in _install_panel, wenn NSApp laeuft), Icon-Animation und
+        # was Panel und Pille ueber das laufende Diktat wissen muessen.
+        self._pill = None
+        self._icon_timer = None
+        self._icon_frame = 0
+        self._attention = False
+        self._mic_name = None
+        self._transcribe_seconds = None
 
         # super() hat gerade das PNG gesetzt — jetzt das SF-Symbol darueberlegen.
         # initializeStatusBar() liest _icon_nsimage beim Launch, der frueh gesetzte
@@ -304,6 +435,9 @@ class VoiceTranscriptApp(rumps.App):
             self.idle_items[sekunden] = item
 
         self.llm_item = rumps.MenuItem("LLM-Bereinigung", callback=self.toggle_llm)
+        # Fuer den Modellvergleich (bench/): Aufnahmen behalten statt loeschen.
+        self.keep_item = rumps.MenuItem(
+            "Aufnahmen für Modellvergleich behalten", callback=self.toggle_keep_recordings)
 
         # Diktieren steht allein oben; alles, was man selten braucht, liegt unter
         # „Einstellungen". Die Statuszeilen bilden eine leise Fusszeile.
@@ -325,11 +459,13 @@ class VoiceTranscriptApp(rumps.App):
                     ]],
                     rumps.separator,
                     self.llm_item,
+                    self.keep_item,
                     rumps.separator,
                     rumps.MenuItem("Fachbegriffe verwalten…", callback=self.manage_glossary),
                     rumps.MenuItem("Shortcuts verwalten…", callback=self.manage_shortcuts),
                     rumps.separator,
                     rumps.MenuItem("Config-Ordner öffnen", callback=self.open_config_dir),
+                    rumps.MenuItem("Aufnahmen-Ordner öffnen", callback=self.open_recordings_dir),
                     rumps.MenuItem("Historie löschen…", callback=self.clear_history),
                 ],
             ],
@@ -394,8 +530,14 @@ class VoiceTranscriptApp(rumps.App):
         """
         # Neu anlaufen lassen bei Aufnahmebeginn und beim Uebergang in die
         # Verarbeitung; von "transcribing" nach "processing" laeuft er weiter.
+        jetzt = time.monotonic()
+        if self._state == "transcribing" and state == "processing" and self._phase_started:
+            # Fuer die Unterzeile im Panel: „Erkannt in 1,5 s“.
+            self._transcribe_seconds = jetzt - self._phase_started
+        if state == "recording" and self._state != state:
+            self._transcribe_seconds = None
         if state in ("recording", "transcribing") and self._state != state:
-            self._phase_started = time.monotonic()
+            self._phase_started = jetzt
         self._state = state
         _on_main(self._apply_state)
 
@@ -403,7 +545,56 @@ class VoiceTranscriptApp(rumps.App):
         self._apply_icon()
         self.dictate_item.title = self._dictate_title()
         self._sync_elapsed_timer()
+        self._sync_pill()
         self._refresh_panel_status()
+
+    def _sync_pill(self):
+        """Pille zum Zustand. Ein Ausgang (Eingefügt, …) bleibt stehen, bis er
+        selbst ausblendet — das anschliessende "idle" darf ihn nicht wegnehmen."""
+        if self._pill is None:
+            return
+        try:
+            if self._state == "recording":
+                self._pill.show("recording", hint=self._pill_hint())
+            elif self._state in PILL_TITLES:
+                self._pill.show(self._state, PILL_TITLES[self._state])
+            elif self._pill.state in PILL_ANIMATED:
+                self._pill.hide()
+        except Exception as e:
+            log(f"Pille nicht aktualisierbar: {type(e).__name__}: {e}")
+
+    def _pill_hint(self):
+        if push_to_talk():
+            return "Loslassen stoppt"
+        return f"{self.panel_hotkey_label()} stoppt"
+
+    def _pill_clicked(self):
+        if self._state == "recording":
+            self.toggle_dictation()
+
+    def _on_outcome(self, art, detail):
+        """Ausgang des Diktats (aus dem Diktat-Thread) — zeigt ihn in der Pille."""
+        sekunden = None
+        if art == "done" and self._phase_started is not None:
+            sekunden = time.monotonic() - self._phase_started
+
+        def zeigen():
+            if self._pill is None:
+                return
+            try:
+                if art == "done":
+                    words = (detail or {}).get("words")
+                    self._pill.show("done", "Eingefügt", format_done(words, sekunden))
+                elif art == "clipboard":
+                    self._pill.show("clipboard", "Im Clipboard", "drücken")
+                elif art == "empty":
+                    self._pill.show("empty", "Nichts erkannt", detail or "")
+                else:
+                    self._pill.show("error", "Fehler", detail or "")
+            except Exception as e:
+                log(f"Pille: Ausgang nicht anzeigbar: {type(e).__name__}: {e}")
+
+        _on_main(zeigen)
 
     def _sync_elapsed_timer(self):
         """Sekundentakt nur waehrend der Aufnahme.
@@ -427,20 +618,59 @@ class VoiceTranscriptApp(rumps.App):
     def _tick_elapsed(self, _=None):
         self._refresh_panel_status()
 
+    def _icon_frames(self):
+        """Bilder fuer den aktuellen Zustand; mehr als eines heisst: animieren."""
+        if self._state == "recording":
+            frames = PULSE_FRAMES
+        elif self._state in ("transcribing", "processing"):
+            frames = WAVE_FRAMES
+        elif self._attention and ATTENTION_IMAGE is not None:
+            frames = [ATTENTION_IMAGE]
+        else:
+            frames = [SYMBOL_IMAGES.get(self._state)]
+        frames = [f for f in frames if f is not None]
+        return frames or [SYMBOL_IMAGES.get(self._state)]
+
     def _apply_icon(self):
-        image = SYMBOL_IMAGES.get(self._state)
+        frames = self._icon_frames()
+        image = frames[0] if frames else None
         if image is None:
+            self._stop_icon_timer()
             self.icon = ICONS[self._state]  # PNG-Fallback
             return
 
         # rumps' icon-Setter laedt ausschliesslich aus Dateien, deshalb die NSImage
         # direkt hinterlegen. setStatusBarIcon() liest genau dieses Attribut — auch
         # initializeStatusBar() beim Launch, ein frueher Aufruf geht also nicht verloren.
+        self._icon_frame = 0
         self._icon_nsimage = image
         try:
             self._nsapp.setStatusBarIcon()
         except AttributeError:
             pass  # noch kein Statusitem — der Launch zeichnet es selbst
+
+        if len(frames) > 1 and self._icon_timer is None:
+            self._icon_timer = rumps.Timer(self._icon_tick, 1.0 / ICON_FPS)
+            self._icon_timer.start()
+        elif len(frames) <= 1:
+            self._stop_icon_timer()
+
+    def _stop_icon_timer(self):
+        if self._icon_timer is not None:
+            self._icon_timer.stop()
+            self._icon_timer = None
+
+    def _icon_tick(self, _=None):
+        """Naechstes Bild direkt an den Button — ohne rumps' Umweg ueber Dateien."""
+        frames = self._icon_frames()
+        if len(frames) <= 1:
+            self._stop_icon_timer()
+            return
+        self._icon_frame = (self._icon_frame + 1) % len(frames)
+        try:
+            self._nsapp.nsstatusitem.button().setImage_(frames[self._icon_frame])
+        except AttributeError:
+            pass
 
     def _llm_status_title(self):
         # Symbol nur, wenn etwas zu tun ist — sonst wird die Fusszeile zum Jahrmarkt.
@@ -470,6 +700,14 @@ class VoiceTranscriptApp(rumps.App):
             self.access_status_item.title = "⚠ Bedienungshilfen fehlen — klicken"
         self.access_status_item._menuitem.setHidden_(granted)
 
+        # Oranger Punkt am Icon, wenn etwas zu tun ist — nur in Ruhe, waehrend
+        # eines Diktats zaehlt dessen Zustand.
+        achtung = (not granted) or self.llm_status_item.title.startswith("⚠")
+        if achtung != self._attention:
+            self._attention = achtung
+            if self._state == "idle":
+                self._apply_icon()
+
     # ─── Popover-Panel ───
 
     def _install_panel(self, _=None):
@@ -493,6 +731,13 @@ class VoiceTranscriptApp(rumps.App):
             self._panel = None
             self._panel_router = None
             status_item.setMenu_(self._menu._menu)
+
+        # Die Pille unabhaengig vom Panel: scheitert sie, bleiben die Mitteilungen.
+        try:
+            self._pill = Pill(asr.active_level, self.panel_elapsed, self._pill_clicked)
+        except Exception as e:
+            log(f"Pille nicht anlegbar, bleibe bei Mitteilungen: {type(e).__name__}: {e}")
+            self._pill = None
 
     def _status_clicked(self, right):
         if right or self._panel is None:
@@ -534,7 +779,26 @@ class VoiceTranscriptApp(rumps.App):
         return self._state
 
     def panel_dictate_label(self):
-        return DICTATE_LABELS[self._state]
+        return PANEL_LABELS[self._state]
+
+    def panel_level(self):
+        return asr.active_level()
+
+    def panel_subtitle(self):
+        """Unterzeile der Taste waehrend der Verarbeitung."""
+        if self._state == "transcribing":
+            return engine_name(asr.engine())
+        if self._state == "processing" and self._transcribe_seconds is not None:
+            return f"Erkannt in {self._transcribe_seconds:.1f} s".replace(".", ",")
+        return ""
+
+    def panel_status_action(self, aktion):
+        """Klick auf die Fusszeile. Bis hierher fehlte diese Methode — der Klick auf
+        „Bedienungshilfen fehlen“ im Panel lief ins Leere."""
+        if self._panel is not None:
+            self._panel.close()
+        if aktion == "accessibility":
+            self.fix_accessibility(None)
 
     def panel_hotkey_label(self):
         return format_hotkey(
@@ -542,40 +806,58 @@ class VoiceTranscriptApp(rumps.App):
         )
 
     def panel_history(self):
+        heute = datetime.now().date()
         entries = []
         for entry in load_history()[:HISTORY_MENU_ITEMS]:
             text = entry["result"]
             label = text.replace("\n", " ")
             if len(label) > PANEL_LABEL_CHARS:
                 label = label[:PANEL_LABEL_CHARS] + "…"
+            try:
+                tag = datetime.fromisoformat(entry.get("timestamp") or "").date()
+            except (TypeError, ValueError):
+                tag = None
             entries.append({
                 "time": _format_time(entry.get("timestamp")),
+                "day": day_label(tag, heute),
                 "label": label,
                 "text": text,
             })
         return entries
 
     def panel_status(self):
-        """Die eine Statuszeile: Punkt + Text links, Engine rechts.
+        """Die Fusszeile: Punkt + Text links, Modelle als Chips rechts.
 
-        Frueher standen hier drei Zeilen — LLM-Status, Bedienungshilfen-Warnung und
-        ein dauerhafter Rechtsklick-Hinweis — fuer 60 pt Hoehe. Die Warnung ist die
-        einzige, die ein Handeln verlangt, also verdraengt sie den LLM-Status; die
-        Engine passt daneben.
+        Sie sagt, was gerade laeuft. Die Bedienungshilfen-Warnung verdraengt in Ruhe
+        alles andere — sie ist das Einzige, was ein Handeln verlangt.
         """
-        beschreibung = {"whisper": "Whisper", "yap": "Apple Speech"}
-        rechts = beschreibung.get(asr.engine(), asr.engine())
+        engine = engine_name(asr.engine())
+        llm = llm_name() if llm_enabled() else None
 
+        if self._state == "recording":
+            mic = f" · {self._mic_name}" if self._mic_name else ""
+            return {"text": f"Nimmt auf{mic}", "tone": "rec", "chips": []}
+        if self._state == "transcribing":
+            return {"text": f"Erkennung mit {engine}", "tone": "busy", "chips": []}
+        if self._state == "processing":
+            return {"text": f"Bereinigung mit {llm or 'Regex'}", "tone": "busy",
+                    "chips": [engine]}
+
+        chips = [engine] + ([llm] if llm else [])
         if not permissions.is_trusted():
-            return {
-                "text": "Bedienungshilfen fehlen — klicken",
-                "warn": True,
-                "action": "accessibility",
-                "right": rechts,
-            }
+            # Ohne Chips: die Warnung braucht die Breite, die Modelle nicht.
+            return {"text": "Bedienungshilfen fehlen — klicken", "tone": "warn",
+                    "warn": True, "action": "accessibility", "chips": []}
 
         titel = self._llm_status_title()
-        return {"text": titel, "warn": "⚠" in titel, "right": rechts}
+        texte = {
+            "LLM bereit": ("Bereit", "ok"),
+            "LLM bereit — Modelle entladen": ("Bereit · Modelle entladen", "ok"),
+            "LLM lädt Modell…": ("Lädt Modell …", "busy"),
+            "LLM-Bereinigung aus": ("Bereit · Bereinigung aus", "ok"),
+        }
+        text, ton = texte.get(titel, (titel.replace("⚠ ", ""), "warn" if "⚠" in titel else "ok"))
+        return {"text": text, "tone": ton, "warn": ton == "warn", "chips": chips}
 
     def panel_toggle_dictation(self):
         # Das Panel schliessen: waehrend des Diktats liegt der Fokus sonst hier
@@ -615,6 +897,7 @@ class VoiceTranscriptApp(rumps.App):
             item.state = 1 if wert == grenze else 0
 
         self.llm_item.state = 1 if llm_enabled() else 0
+        self.keep_item.state = 1 if keep_recordings() else 0
 
     def _einstellung_setzen(self, schluessel, wert):
         self.settings[schluessel] = wert
@@ -659,6 +942,17 @@ class VoiceTranscriptApp(rumps.App):
             self._llm_restart_zuletzt = 0.0
             self._start_llm_server()
         self._update_status()
+
+    def toggle_keep_recordings(self, _):
+        """Aufnahmen fuer den Modellvergleich behalten. Bleiben lokal im
+        Aufnahmen-Ordner; ausgeschaltet wird wie bisher geloescht."""
+        neu = not keep_recordings()
+        self._einstellung_setzen("keep_recordings", neu)
+        notify("Aufnahmen", "werden behalten" if neu else "werden wieder gelöscht")
+
+    def open_recordings_dir(self, _):
+        os.makedirs(RECORDINGS_DIR, exist_ok=True)
+        subprocess.run(["open", RECORDINGS_DIR], timeout=OPEN_TIMEOUT)
 
     def open_settings_menu(self):
         """Klappt das Einstellungs-Untermenue am Zahnrad im Panel auf.
@@ -904,12 +1198,26 @@ class VoiceTranscriptApp(rumps.App):
         if self._dictation_thread is None or not self._dictation_thread.is_alive():
             return
         from voice_transcript.main import stop_dictation
-        stop_dictation()
+        if stop_dictation():
+            self._mark_stopped()
+
+    def _mark_stopped(self):
+        """Nach dem Stoppen sofort „wird erkannt“ zeigen.
+
+        Bis hierher meldete erst dictate() den Wechsel — und zwar nach der
+        Transkription. Waehrend Whisper lief (1,5 s fuer 25 s Diktat, bei fuenf
+        Minuten ~19 s), standen Icon und Panel weiter auf „Aufnahme“, obwohl das
+        Mikrofon schon aus war.
+        """
+        laeuft = self._dictation_thread is not None and self._dictation_thread.is_alive()
+        if laeuft and self._state == "recording":
+            self._set_state("transcribing")
 
     def toggle_dictation(self, _=None):
         if self.recording:
             from voice_transcript.main import stop_dictation
             if stop_dictation():
+                self._mark_stopped()
                 return
 
             # Kein laufender yap-Prozess, obwohl der Zustand "Aufnahme" oder
@@ -938,6 +1246,7 @@ class VoiceTranscriptApp(rumps.App):
         self._set_state("recording")
 
         def on_start():
+            self._mic_name = _default_mic_name()
             self._set_state("recording")
 
         def on_stop():
@@ -949,9 +1258,13 @@ class VoiceTranscriptApp(rumps.App):
         def on_result(text):
             _on_main(self._refresh_history)
 
+        # Nur mit Pille die Ausgaenge selbst zeigen — ohne bleiben die
+        # macOS-Mitteilungen, sonst erfaehrt man von einem Fehlschlag gar nichts.
+        on_outcome = self._on_outcome if self._pill is not None else None
+
         try:
             dictate(on_start=on_start, on_stop=on_stop, on_polish=on_polish,
-                    on_result=on_result)
+                    on_result=on_result, on_outcome=on_outcome)
         except Exception as e:
             log(f"Diktat-Thread abgebrochen: {type(e).__name__}: {e}")
         finally:

@@ -141,10 +141,11 @@ launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.voicetranscript.ap
 
 ## Benutzung
 
-1. **`⌃⌘E` drücken** — Ton („Tink"), Icon wird zum Aufnahme-Symbol
+1. **`⌃⌘E` drücken** — Ton („Tink"), das Icon wird rot und atmet, unten mittig erscheint die
+   Aufnahme-Pille mit Live-Pegel
 2. **Auf Deutsch sprechen**
-3. **`⌃⌘E` erneut drücken** — Icon zeigt Verarbeitung, dann wird der Text am Cursor eingefügt
-   (Ton „Purr")
+3. **`⌃⌘E` erneut drücken** (oder auf die Pille klicken) — die Pille zeigt „Erkennt …" und
+   „Bereinigt …", dann wird der Text am Cursor eingefügt (Ton „Purr", Pille „✓ Eingefügt")
 
 **Scheitert das Einfügen, bleibt der Text im Clipboard** — dann reicht `⌘V`. Klappt es, wird deine
 vorherige Zwischenablage wiederhergestellt: ein Diktat soll nicht verbrauchen, was du kopiert
@@ -156,42 +157,64 @@ Nichts ersetzt zu werden. Und zwischen Einfügen und Wiederherstellen liegt eine
 (`PASTE_SETTLE_SECONDS`), weil `osascript` zurückkehrt, sobald das Tastenereignis abgeschickt ist —
 die Ziel-App liest die Zwischenablage erst danach.
 
+### Aufnahme-Pille
+
+Während eines Diktats schwebt unten mittig eine dunkle Pille über allen Fenstern, wie ein
+System-HUD. Entworfen in Claude Design (Canvas „Voice Transcript Design", Zeichenfläche
+„Aufnahme-Pille"), gebaut in `pill.py`.
+
+| Zustand | Anzeige |
+|---|---|
+| Aufnahme | roter, pulsierender Punkt · Live-Pegel vom Mikrofon · Dauer · „⌃⌘⇧E stoppt" |
+| Erkennung | Wellenform, deren Balken nacheinander aufleuchten · „Erkennt …" · Dauer seit dem Stoppen |
+| Bereinigung | „Bereinigt …" · Dauer · Laufband am unteren Rand |
+| Eingefügt | grüner Haken · „42 Wörter · 4,6 s" — nach 1,2 s blendet sie aus |
+| Nur im Clipboard | orange · „⌘V drücken" — bleibt 4 s |
+| Nichts erkannt | mit Hinweis („Mikrofon stumm?", „Zu kurz") |
+
+Die Pille **ersetzt die macOS-Mitteilungen** „Starte Diktat…" und „Text eingefügt!" — sie stehen
+dort, wo man hinschaut, und verschwinden von selbst. Ohne Pille (Kommandozeile, Raycast) bleiben
+die Mitteilungen.
+
+- **`NSPanel` mit `NonactivatingPanel`:** ein Klick stoppt die Aufnahme, ohne die App zu aktivieren —
+  sonst landete der Text danach im falschen Fenster.
+- **Der Pegel ist echt:** `AVAudioRecorder` mit Metering, dBFS linear auf 0–1 (`recorder.level_from_db`,
+  Untergrenze −55 dB), schnell hoch, langsam runter. Bei `yap` gibt es keinen Pegel, dann atmen die
+  Balken ruhig, statt einen Ausschlag zu erfinden.
+- **Ein Timer läuft nur, solange etwas animiert ist** (30 fps), und nie bei ausgeblendeter Pille.
+
 ### Panel (Linksklick)
 
-Ein Linksklick auf das Icon öffnet ein Popover — kein Menü, sondern ein kleines Fenster,
-**320 × 310 pt**:
+Ein Linksklick auf das Icon öffnet ein Popover, **340 × 436 pt**, entworfen in Claude Design
+(Zeichenfläche „Panel"):
 
 ```
-┌──────────────────────────────────┐
-│  ┌────────────────────────────┐  │
-│  │ Diktieren           ⌃⌘⇧E   │  │  ← Hotkey rechtsbündig in der Taste
-│  └────────────────────────────┘  │     Titel rot während der Aufnahme
-│  Letzte Diktate                  │
-│   11:00  Der Bilanzkreis für …   │
-│   10:05  Könnten wir es …  Kop…  │  ← Zeile unter dem Zeiger, weiß auf Blau
-│   00:30  Haben wir jetzt noch …  │
-│   00:29  Kurz zusammengefasst…   │
-│  ● LLM bereit           Whisper  │  ← eine Statuszeile, Engine rechts
-└──────────────────────────────────┘
+┌──────────────────────────────────────┐
+│ ┌────────────────────────────┐ ┌──┐  │
+│ │ 🎙 Diktieren   [⌃][⌘][⇧][E] │ │⚙ │  │  ← Hotkey als Tastenkappen
+│ └────────────────────────────┘ └──┘  │
+│  HEUTE                               │
+│  15:41  Kannst du die Latenz beim    │  ← zweizeilig
+│         Rollout nochmal prüfen …     │
+│  15:12  Der Bilanzkreis für  [Kopieren]  ← unter dem Zeiger, weiß auf Akzent
+│  GESTERN                             │
+│  17:26  Für die Migration brauchen … │
+│ ──────────────────────────────────── │
+│  ● Bereit      [Whisper turbo][Gemma 4]  ← Fußzeile: Zustand + Modelle
+└──────────────────────────────────────┘
 ```
 
 | Element | Funktion |
 |---------|----------|
-| **Diktier-Taste** | folgt dem Zustand („Aufnahme stoppen", „Wird erkannt…", „Wird bereinigt…"), Titel systemrot während der Aufnahme; der Hotkey steht rechtsbündig darin |
-| **Letzte Diktate** | die letzten 10, scrollbar. Die Zeile unter dem Zeiger hebt sich hervor und zeigt rechts `Kopieren`; Klick kopiert und schließt das Panel |
-| **Statuszeile** | Punkt + LLM-Zustand links, benutzte Erkennung rechts. Fehlen die Bedienungshilfen, **ersetzt** die Warnung den LLM-Status und färbt den Punkt orange — ein Klick öffnet die Systemeinstellungen |
+| **Diktier-Taste** | Ruhe: Akzentfarbe, Hotkey als Tastenkappen. Aufnahme: rot, Live-Pegel, Dauer. Verarbeitung: ruhig, „Wird bereinigt …" mit Unterzeile („Erkannt in 1,5 s"), Laufband, kein Klickziel |
+| **Historie** | die letzten 10, nach Tagen gruppiert („Heute", „Gestern", „Fr., 27. Nov."), zweizeilig. Die Zeile unter dem Zeiger zeigt `Kopieren`; Klick kopiert und schließt das Panel |
+| **Fußzeile** | was gerade läuft: „Bereit", „Nimmt auf · MacBook Air-Mikrofon", „Erkennung mit …", „Bereinigung mit …" — rechts die Modelle. Fehlen die Bedienungshilfen, **ersetzt** die Warnung alles andere, ein Klick öffnet die Systemeinstellungen |
 
-Drei Entscheidungen, die Höhe gespart haben (392 → 310 pt):
-
-- **Der Hotkey steht in der Taste**, rechtsbündig über einen Tabstopp im attributierten Titel.
-  Frei darunter band er eine eigene Zeile und stellte den Bezug nur her, indem er ihn behauptete.
-- **Keine Kopfzeile.** Wer das Panel öffnet, hat gerade auf das Icon geklickt.
-- **Eine Statuszeile statt dreier** und kein dauerhafter Rechtsklick-Hinweis — eine
-  Gebrauchsanweisung für etwas, das man einmal lernt.
-
-Die Hervorhebung unter dem Zeiger braucht eine **eigene View mit `NSTrackingArea`**: ein randloser
-`NSButton` hebt sich nicht von selbst hervor und meldet kein Betreten. Der Platz für `Kopieren`
-wird nur im Hover reserviert — dauerhaft kostete er jede Zeile rund 20 Zeichen.
+Taste, Zeilen und Fußzeile zeichnen sich selbst (`drawRect_`): eine bezelte `NSButton` lässt sich
+nicht färben, und ein randloser `NSButton` hebt sich nicht hervor. Damit VoiceOver sie trotzdem
+findet, melden Taste und Zeilen sich als Knopf mit Beschriftung. Die ruhigen Flächen (Zahnrad,
+Chips) bestimmen Hell/Dunkel zur Zeichenzeit — eine dynamische `NSColor` verlor gemessen ihre
+Transparenz und zeichnete im Dunkelmodus deckend weiße Blöcke.
 
 ### Menü (Rechtsklick)
 
@@ -213,32 +236,33 @@ nie — für das Panel muss es also abgeklemmt werden (`panel.attach`). Der Rech
 zurück, öffnet es und klemmt es wieder ab. Lässt sich das Popover nicht zeigen, fällt der Linksklick
 automatisch auf das Menü zurück, damit der Klick nicht ins Leere geht.
 
-Die Statuszeile zeigt, ob die LLM-Bereinigung tatsächlich greift — ohne sie merkt man einen
-ausgefallenen Server nur daran, dass der Text schlechter aussieht. Ein Symbol steht nur dort, wo
-etwas zu tun ist:
+Die Fußzeile im Panel und die Statuszeile im Menü zeigen, ob die LLM-Bereinigung tatsächlich
+greift — ohne sie merkt man einen ausgefallenen Server nur daran, dass der Text schlechter aussieht:
 
-| Anzeige | Bedeutung |
-|---------|-----------|
-| `LLM bereit` | Server läuft, Modell geladen, Socket erreichbar |
-| `LLM lädt Modell…` | Server gestartet, Modell noch nicht im RAM (dauert nach dem App-Start etwas) |
-| `⚠ LLM nicht erreichbar` | Server läuft nicht — es kommt nur der Füllwörter-Filter (siehe Troubleshooting) |
-| `LLM-Bereinigung aus` | `LLM_ENABLED = False` in `config.py` |
+| Panel | Menü | Bedeutung |
+|-------|------|-----------|
+| `Bereit` | `LLM bereit` | Server läuft, Socket erreichbar |
+| `Bereit · Modelle entladen` | `LLM bereit — Modelle entladen` | Speicher freigegeben, lädt beim nächsten Diktat |
+| `Lädt Modell …` | `LLM lädt Modell…` | Server gestartet, Modell noch nicht im RAM |
+| `LLM nicht erreichbar` (orange) | `⚠ LLM nicht erreichbar` | nur der Füllwörter-Filter greift (siehe Troubleshooting) |
+| `Bereit · Bereinigung aus` | `LLM-Bereinigung aus` | in den Einstellungen abgeschaltet |
 
 ### Das Menüleisten-Icon
 
-Die Zustände nutzen SF Symbols, keine mitgelieferten Bilder — Vektoren bleiben in jeder Größe
-scharf und macOS passt sie an Hell/Dunkel an:
+SF Symbols statt mitgelieferter Bilder — scharf in jeder Größe, Hell/Dunkel macht macOS:
 
 | Zustand | Symbol | Darstellung |
 |---------|--------|-------------|
 | Ruhe | `mic` | einfarbig, folgt der Menüleiste |
-| Aufnahme | `mic.fill` | gefüllt und in Systemrot |
-| Verarbeitung | `waveform` | einfarbig, folgt der Menüleiste |
+| Aufnahme | `mic.fill` | Systemrot, **atmet** zwischen voll und 50 % (1,4 s) |
+| Verarbeitung | `waveform` | die Balken leuchten nacheinander auf (variable Farbe) |
+| Achtung | `mic` + oranger Punkt | Bedienungshilfen fehlen oder LLM nicht erreichbar — nur in Ruhe |
 
-Rot funktioniert nur, weil ein eingefärbtes SF Symbol als `template=False` zurückkommt. Die
-früheren PNGs in `assets/` enthielten zwar einen roten Punkt, doch bei `template=True` verwirft
-macOS jede Farbe und zeichnet nur die Alpha-Maske — das Rot war nie zu sehen. Die PNGs bleiben als
-Fallback liegen, falls das System ein Symbol nicht kennt.
+Animiert wird mit 12 vorberechneten Bildern pro Sekunde, und nur in den bewegten Zuständen. Rot
+funktioniert nur, weil ein eingefärbtes SF Symbol als `template=False` zurückkommt — bei
+`template=True` verwirft macOS jede Farbe. Aus demselben Grund ist das Achtung-Icon gezeichnet: der
+Handler malt das Mikrofon zur Zeichenzeit in `labelColor`, damit es trotz Farbe der Menüleiste
+folgt. Die PNGs in `assets/` bleiben als Fallback, falls das System ein Symbol nicht kennt.
 
 ### Text-Shortcuts
 
@@ -258,7 +282,8 @@ Alles unter `~/Library/Application Support/VoiceTranscript/` (Menü → „Confi
 |-------|--------|
 | `shortcuts.json` | Text-Shortcuts (`{"trigger": "ersetzung"}`) |
 | `glossary.json` | Fachbegriffe als Liste — phonetischer Abgleich **und** System-Prompt |
-| `settings.json` | Hotkey, `asr_engine` (`whisper`/`yap`), `model_idle_timeout` (Sekunden, 0 = nie entladen) |
+| `settings.json` | Hotkey, `asr_engine` (`whisper`/`yap`), `model_idle_timeout` (Sekunden, 0 = nie entladen), `keep_recordings` |
+| `aufnahmen/` | nur mit „Aufnahmen für Modellvergleich behalten“: je Diktat `<zeit>.wav` + `<zeit>.roh.txt` — bleibt lokal, siehe `bench/` |
 | `history.json` | letzte 20 Diktate (Rohtext + Ergebnis + Zeitstempel) |
 | `project_dir` | Repo-Pfad, von `build.sh` geschrieben |
 | `app.log` | Hotkey-Registrierung, `yap`-Fehler, abgelehntes Einfügen — die App hat als Bundle kein Terminal, hier landen die Details |
@@ -296,6 +321,48 @@ Ein Diktat durchläuft fünf Stufen (`main.py: dictate()`):
 **Der LLM-Server** (`llm_server.py`) hält das Modell dauerhaft im RAM und lauscht auf dem
 Unix-Socket `/tmp/voice_transcript_llm.sock` — ohne ihn würde jedes Diktat mehrere Sekunden aufs
 Modell-Laden warten. Die Menüleisten-App startet ihn beim Launch und beendet ihn beim Quit.
+
+### Tempo
+
+Gemessen auf einem M4 Air, vom Stoppen bis zum fertigen Text:
+
+| | vorher | jetzt |
+|---|---|---|
+| erstes Diktat nach dem Entladen (25 s Audio) | 9–14 s | **~4 s** |
+| nur die Bereinigung, 14 echte Diktate zusammen | 55,6 s | **31,6 s** |
+
+Das Vorladen braucht 3–6 s und fällt in die Sprechzeit; wer kürzer spricht, wartet den Rest.
+
+- **Vorladen beim Aufnahmestart** (`asr.warmup_async`, Server-Aktion `warmup`). Laut `app.log`
+  entlädt der Server nach jeder Sitzung, fast jedes Diktat war damit ein Kaltstart — 1,2 s für
+  Whisper und 3,3 s für Gemma, und zwar *nach* dem Stoppen.
+- **Vorberechneter System-Prompt** (`LLMServer._prefix_cache`). System-Prompt und Glossar sind
+  520 Tokens; deren Vorfüllen kostete bei jedem Diktat rund 1 s. Jetzt einmal, als KV-Cache, der
+  pro Anfrage kopiert wird — neu berechnet nur nach einer Glossar-Änderung oder dem Entladen.
+- **Prompt-Lookup-Dekodieren** (`lookup_decode`). Bereinigen heißt meist abschreiben — in 12 von
+  20 Diktaten der Historie war die Ausgabe wortgleich. Der Server schlägt deshalb die nächsten
+  4 Tokens direkt aus dem Diktat vor, und Gemma prüft sie in einem Rechenschritt; passt einer
+  nicht, gilt ab dort Gemmas Vorhersage. Ohne Hilfsmodell, und gierig statt mit Temperatur.
+  4 ist gemessen die beste Länge (k=8: 37,9 s, k=12: 40,6 s — längere Vorschläge scheitern öfter
+  und kosten trotzdem Rechenzeit).
+
+> **Warum spekulatives Dekodieren mit Gemma vorher scheiterte:** 20 der Schichten haben ein
+> Gleitfenster von 512 Tokens, mlx-lm hält sie in einem `RotatingKVCache` — und der lässt sich
+> nicht zurückspulen, sobald er übergelaufen ist. Mit 520 Tokens System-Prompt ist das vor dem
+> ersten Wort der Fall. Ein unbegrenzter Cache, dessen Maske das Fenster durchsetzt
+> (`WindowedKVCache`), rechnet dasselbe und lässt sich jederzeit kürzen. Gegenüber gieriger
+> Einzelschritt-Dekodierung waren 10 von 14 Ausgaben identisch, die übrigen gleichwertig
+> („irgendetwas" ↔ „etwas", ein Komma) — Rundungsunterschiede, weil mehrere Tokens auf einmal
+> gerechnet werden.
+
+**Alle MLX-Arbeit läuft auf einem Thread** (`LLMServer._auf_mlx`). MLX bindet Arrays an den
+Stream des Threads, in dem sie entstehen; der Server bedient aber jede Verbindung in einem eigenen
+Thread. Solange ein Modell im selben Thread geladen und benutzt wurde, fiel das nicht auf — mit dem
+Vorladen nicht mehr: „There is no Stream(gpu, 1) in current thread", und die App wich still auf
+yap und den Einzelprozess aus, der Gemma bei jedem Diktat neu lädt.
+
+Dazu kleinere Dinge: Mitteilungen werden nicht mehr abgewartet (je ~0,1 s, eine davon lag *vor* dem
+Aufnahmestart), und die Zwischenablage wird erst nach der Rückmeldung wiederhergestellt.
 
 Der Textbereinigung ist bewusst misstraut. Drei Fälle führen dazu, dass der unbereinigte Text
 gewinnt — jeder mit Benachrichtigung und Eintrag in `app.log`:
@@ -446,7 +513,7 @@ die in geschriebenem Deutsch nie ein Wort sind — die dürfen auch dann weg, we
 
 ```bash
 uv sync            # installiert pytest mit (Dev-Gruppe)
-uv run pytest      # 103 Tests, ~0,1 s
+uv run pytest      # 164 Tests, ~0,3 s
 ```
 
 Getestet sind die reinen Funktionen — dort, wo Regressionen die Ausgabe *lautlos*
@@ -460,6 +527,8 @@ verschlechtern:
 | `test_history.py` | kaputte `history.json` verhindert den App-Start nicht |
 | `test_guards.py` | Token-Budget, Längen-Wächter, `<think>`-Blöcke |
 | `test_hotkey.py` | Keycode-Auflösung, Layout schlägt US-Tabelle, Fehlermeldungen |
+| `test_ui_helpers.py` | Pegel-Skala, Tage der Historie, „42 Wörter · 4,6 s“, Kurzname des Modells |
+| `test_guards.py` (Präfix) | der vorberechnete Teil endet vor dem Diktat, nicht vor dem Beispiel im System-Prompt |
 
 Zwei echte Fehler haben die Tests beim Schreiben gefunden: eine kaputte
 `shortcuts.json` riss das Diktat mit, und eine kaputte `history.json` verhinderte den
@@ -498,6 +567,7 @@ voice_transcript/
     ├── asr.py                    # Engine-Wahl Whisper/yap, zweistufiger Rückfall
     ├── recorder.py               # Mikrofonaufnahme (AVAudioRecorder) für Whisper
     ├── panel.py                  # Popover-Panel am Statusitem (Linksklick)
+    ├── pill.py                   # Aufnahme-Pille (schwebendes HUD während des Diktats)
     ├── permissions.py            # Bedienungshilfen-Status abfragen und anfordern
     ├── applog.py                 # Log nach Application Support
     ├── llm.py                    # Client: Socket + Subprozess-Fallback

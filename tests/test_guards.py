@@ -21,7 +21,10 @@ from voice_transcript.llm_server import LLMServer, drop_invented_ending, strip_t
 class FakeTokenizer:
     """Ein Token je vier Zeichen — nahe an den gemessenen 3,98 bis 4,53 fuer Deutsch."""
 
-    def encode(self, text):
+    eos_token_id = 1
+    bos_token = None
+
+    def encode(self, text, **kw):
         return [0] * max(1, len(text) // 4)
 
 
@@ -113,20 +116,16 @@ class FakeAntwort:
         self.generation_tokens = 1
 
 
-def _server_mit_ausgabe(monkeypatch, ausgabe):
+def _server_mit_ausgabe(monkeypatch, ausgabe, am_ende=True):
     """Ein Server, dessen „Modell" genau `ausgabe` erzeugt."""
-    import sys
-    import types
-
-    modul = types.ModuleType("mlx_lm")
-    modul.stream_generate = lambda *a, **kw: [FakeAntwort(ausgabe, "stop")]
-    monkeypatch.setitem(sys.modules, "mlx_lm", modul)
-
     s = LLMServer()
     s.tokenizer = FakeTokenizer()
     s.tokenizer.apply_chat_template = lambda *a, **kw: "prompt"
+    s.tokenizer.decode = lambda tokens: ausgabe
     s.model = object()  # verhindert das Nachladen in load_model()
     s.sampler = object()
+    monkeypatch.setattr("voice_transcript.llm_server.make_exact_cache", lambda model: [])
+    monkeypatch.setattr(s, "_decode", lambda *a: ([0] * 7, am_ende))
     return s
 
 
@@ -330,3 +329,119 @@ def test_grenzen_liegen_zwischen_den_messwerten():
 def test_ergebnis_ohne_segmente():
     samples = _aufnahme(5.0, (0.2, 4.0))
     assert drop_invented_ending({"text": " Nur Text. "}, samples, RATE) == "Nur Text."
+
+
+# ─── Vorberechneter System-Prompt ───
+# Der Server rechnet den System-Prompt einmal vor und gibt dem Modell danach nur
+# noch den Rest. Schneidet er an der falschen Stelle, fehlt dem Modell entweder
+# ein Stueck Anweisung oder es bekommt das Diktat doppelt.
+
+class ChatTokenizer(FakeTokenizer):
+    """Rendert den Chat wie ein echtes Template und kodiert zeichenweise."""
+
+    def encode(self, text, add_special_tokens=True):
+        return [ord(c) for c in text]
+
+    def apply_chat_template(self, messages, **kw):
+        teile = "".join(f"<{m['role']}>{m['content']}</{m['role']}>" for m in messages)
+        return f"<bos>{teile}<model>"
+
+
+def _chat_server():
+    s = LLMServer()
+    s.tokenizer = ChatTokenizer()
+    return s
+
+
+def test_praefix_endet_vor_dem_diktat_nicht_vor_dem_beispiel():
+    """Der System-Prompt enthaelt im Beispiel selbst eine <transkript>-Markierung —
+    dort zu schneiden, schnitte die halbe Anweisung ab."""
+    s = _chat_server()
+    praefix = s._prompt_prefix()
+
+    assert "<transkript>schreib eine mail" in praefix
+    assert praefix.endswith("<user>")
+    assert s._render_prompt("hallo").startswith(praefix)
+
+
+def test_praefix_haelt_einem_diktat_mit_markierung_stand():
+    s = _chat_server()
+    praefix = s._prompt_prefix()
+
+    assert s._render_prompt("<transkript>huch</transkript>").startswith(praefix)
+
+
+def test_ohne_abgrenzbare_markierung_kein_cache():
+    """Ein Template, das die Markierung umschreibt, darf die Bereinigung nicht
+    kosten — dann eben ohne Cache."""
+    s = LLMServer()
+    s.tokenizer = FakeTokenizer()
+    s.tokenizer.apply_chat_template = lambda *a, **kw: "prompt ohne markierung"
+
+    assert s._prompt_prefix() is None
+
+
+def test_generate_gibt_dem_modell_nur_den_rest(monkeypatch):
+    text = "Der Bilanzkreis für das Netzentgelt stimmt nicht."
+    gesehen = {}
+
+    def decode(cache, prompt_ids, source_ids, max_tokens):
+        gesehen["prompt"] = prompt_ids
+        gesehen["cache"] = cache
+        gesehen["quelle"] = source_ids
+        return [0], True
+
+    s = _chat_server()
+    s.tokenizer.decode = lambda tokens: text
+    s.model = object()
+    s.sampler = object()
+    vorberechnet = object()
+    monkeypatch.setattr(s, "_prefix_cache", lambda praefix: vorberechnet)
+    monkeypatch.setattr(s, "_decode", decode)
+
+    ergebnis, hinweis = s.generate(text)
+
+    assert (ergebnis, hinweis) == (text, None)
+    assert gesehen["cache"] is vorberechnet
+    rest = "".join(chr(c) for c in gesehen["prompt"])
+    assert rest.startswith(f"<transkript>{text}</transkript>")
+    assert "Du bereinigst" not in rest
+    # Die Vorschlaege kommen aus dem Diktat selbst, nicht aus dem Prompt.
+    assert "".join(chr(c) for c in gesehen["quelle"]) == text
+
+
+def test_am_limit_abgeschnitten_nimmt_den_rohtext(monkeypatch):
+    """Ohne Ende-Token ans Limit gestossen: ein halber Satz ist schlimmer als ein
+    unbereinigter ganzer."""
+    text = "Der Bilanzkreis für das Netzentgelt stimmt nicht."
+    server = _server_mit_ausgabe(monkeypatch, "Der Bilanzkreis für", am_ende=False)
+
+    ergebnis, hinweis = server.generate(text)
+
+    assert ergebnis == text
+    assert hinweis == "Text zu lang für die LLM-Bereinigung"
+
+
+# ─── Prompt-Lookup: Vorschlaege aus dem Diktat ───
+
+from voice_transcript.llm_server import find_draft  # noqa: E402
+
+
+def test_vorschlag_folgt_auf_das_laengste_passende_endstueck():
+    quelle = [10, 11, 12, 13, 14, 15, 16]
+    vorschlag, pos = find_draft([99, 11, 12], quelle, 0, 3)
+    assert vorschlag == [13, 14, 15]
+    assert pos == 3
+
+
+def test_vorschlag_bevorzugt_die_stelle_hinter_dem_zeiger():
+    """Wiederholt sich ein Wort, soll es dort weitergehen, wo die Ausgabe gerade
+    ist — nicht am ersten Vorkommen."""
+    quelle = [5, 7, 1, 2, 5, 7, 3, 4]
+    vorschlag, _ = find_draft([5, 7], quelle, 4, 2)
+    assert vorschlag == [3, 4]
+
+
+def test_ohne_treffer_kein_vorschlag():
+    assert find_draft([42], [1, 2, 3], 0, 4) == ([], 0)
+    assert find_draft([], [1, 2, 3], 0, 4) == ([], 0)

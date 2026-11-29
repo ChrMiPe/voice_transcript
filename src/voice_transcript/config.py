@@ -126,7 +126,16 @@ MIN_AUDIO_BYTES = 16000
 # Entwurf) hat mit mlx-lm 0.31.3 die Ausgabe veraendert — Abbruch nach ~10 Tokens
 # oder Lauf ins Token-Limit — und keinen verlaesslichen Zeitgewinn gebracht.
 MLX_MODEL = "mlx-community/gemma-4-e4b-it-4bit"
+# Nur noch fuer den Subprozess-Rueckfall (llm_worker.py). Der Server dekodiert
+# gierig mit Prompt-Lookup, siehe LOOKUP_DRAFT_TOKENS.
 MLX_TEMPERATURE = 0.2
+
+# Prompt-Lookup-Dekodieren: Bereinigen heisst meist abschreiben. Der Server schlaegt
+# die naechsten Tokens direkt aus dem Diktat vor, und das Modell prueft sie in einem
+# Rechenschritt. Gemessen an 14 echten Diktaten: 55,6 s -> 31,6 s (1,8x). Vier ist
+# die beste Laenge — laengere Vorschlaege scheitern oefter und kosten trotzdem
+# Rechenzeit (k=8: 37,9 s, k=12: 40,6 s; k=3 und k=5 etwa wie 4).
+LOOKUP_DRAFT_TOKENS = 4
 # Voreinstellung; umschaltbar ueber settings.json bzw. das Menue, ohne Rebuild.
 # Ausgeschaltet bleibt nur der Regex-Filter — die Spracherkennung laeuft weiter.
 LLM_ENABLED = True
@@ -185,6 +194,10 @@ GLOSSARY_MIN_SIMILARITY = 0.6
 # einzusetzen, die niemand gesagt hat.
 GLOSSARY_PROMPT_MAX = 60
 HISTORY_FILE = os.path.join(APP_SUPPORT_DIR, "history.json")
+# Behaltene Aufnahmen fuer den Modellvergleich (bench/), nur bei keep_recordings.
+# Je Diktat <zeit>.wav und <zeit>.roh.txt (was die Erkennung daraus machte); die
+# korrigierte Fassung legt man als <zeit>.txt daneben.
+RECORDINGS_DIR = os.path.join(APP_SUPPORT_DIR, "aufnahmen")
 SETTINGS_FILE = os.path.join(APP_SUPPORT_DIR, "settings.json")
 MAX_HISTORY = 20
 
@@ -201,6 +214,8 @@ DEFAULT_SETTINGS = {
     "llm_enabled": LLM_ENABLED,
     # True: Hotkey halten nimmt auf, loslassen stoppt. False: zweimal druecken.
     "push_to_talk": False,
+    # True: Aufnahmen landen in RECORDINGS_DIR statt im Papierkorb (Modellvergleich).
+    "keep_recordings": False,
 }
 
 
@@ -215,6 +230,11 @@ def model_idle_timeout():
     except (TypeError, ValueError):
         return MODEL_IDLE_TIMEOUT
     return max(0, wert)
+
+
+def keep_recordings():
+    """Aufnahmen fuer den Modellvergleich behalten statt loeschen. Voreinstellung: aus."""
+    return bool(load_settings().get("keep_recordings", False))
 
 
 def push_to_talk():

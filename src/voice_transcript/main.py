@@ -139,13 +139,26 @@ def stop_dictation():
     return True
 
 
-def dictate(on_start=None, on_stop=None, on_polish=None, on_result=None):
+def dictate(on_start=None, on_stop=None, on_polish=None, on_result=None,
+            on_outcome=None):
     """Fuehrt ein Diktat durch. Callbacks fuer UI-Updates.
 
-    on_stop meldet das Ende der Aufnahme (danach laeuft die Erkennung), on_polish
-    den Beginn der LLM-Bereinigung. Zwei Phasen, weil beide merklich dauern und ein
-    einziges "wird verarbeitet" nichts darueber sagt, wie weit es ist.
+    on_stop meldet das Ende der Erkennung, on_polish den Beginn der
+    LLM-Bereinigung. Zwei Phasen, weil beide merklich dauern und ein einziges
+    "wird verarbeitet" nichts darueber sagt, wie weit es ist.
+
+    on_outcome(art, detail) meldet, wie das Diktat ausging: "done" (detail:
+    {"words": n}), "clipboard" (Einfuegen ging nicht), "empty" (nichts erkannt,
+    detail: Grund) oder "error" (detail: Meldung). Wer on_outcome uebergibt, zeigt
+    das selbst an — die Menueleisten-App in der Pille. Dann entfallen die
+    macOS-Mitteilungen dazu; ohne (Kommandozeile, Raycast) bleiben sie.
     """
+    laut = on_outcome is None
+
+    def ausgang(art, detail=None):
+        if on_outcome:
+            on_outcome(art, detail)
+
     if stop_dictation():
         if on_stop:
             on_stop()
@@ -153,15 +166,22 @@ def dictate(on_start=None, on_stop=None, on_polish=None, on_result=None):
 
     if on_start:
         on_start()
-    notify("Yap Dictation", "Starte Diktat...")
+    if laut:
+        notify("Yap Dictation", "Starte Diktat...")
     subprocess.Popen(["afplay", "/System/Library/Sounds/Tink.aiff"])
 
     try:
         session, benutzt = asr.start()
         if session is None:
             log(f"Aufnahme nicht startbar: {benutzt}")
-            notify("Fehler", str(benutzt)[:120])
+            if laut:
+                notify("Fehler", str(benutzt)[:120])
+            ausgang("error", "Aufnahme nicht möglich")
             return None
+
+        # Erst nach dem Aufnahmestart: das Mikrofon soll keine Millisekunde auf
+        # den Server warten.
+        asr.warmup_async()
 
         raw_text, fehler = asr.finish(session)
 
@@ -172,7 +192,9 @@ def dictate(on_start=None, on_stop=None, on_polish=None, on_result=None):
             # Ohne Log war „nichts gesagt" nicht von „Mikrofon verweigert" zu
             # unterscheiden — beides sah nach leerem Ergebnis aus.
             log(f"Spracherkennung ({benutzt}) ohne Ergebnis: {fehler or '—'}")
-            notify("Spracherkennung", str(fehler or "Kein Text erkannt").splitlines()[0][:120])
+            if laut:
+                notify("Spracherkennung", str(fehler or "Kein Text erkannt").splitlines()[0][:120])
+            ausgang("empty", empty_hint(fehler))
             return None
 
         # Pipeline: Glossar -> Shortcuts -> Verzoegerungslaute -> LLM.
@@ -193,19 +215,29 @@ def dictate(on_start=None, on_stop=None, on_polish=None, on_result=None):
         write_clipboard(text.encode("utf-8"))
         save_to_history(raw_text, text)
 
-        if _paste_at_cursor():
-            _restore_clipboard(previous_clipboard)
-        # Bei Fehlschlag bleibt der diktierte Text liegen — dann ist ⌘V die
-        # Rettung und darf nicht weggeraeumt werden.
+        eingefuegt = _paste_at_cursor(laut=laut)
+        if eingefuegt:
+            ausgang("done", {"words": len(text.split())})
+        else:
+            # Bei Fehlschlag bleibt der diktierte Text liegen — dann ist ⌘V die
+            # Rettung und darf nicht weggeraeumt werden.
+            ausgang("clipboard")
 
         if on_result:
             on_result(text)
+
+        # Erst nach der Rueckmeldung: das Wiederherstellen wartet eine halbe
+        # Sekunde, und die soll die Pille nicht aufhalten.
+        if eingefuegt:
+            _restore_clipboard(previous_clipboard)
 
         return text
 
     except Exception as e:
         log(f"Diktat fehlgeschlagen: {type(e).__name__}: {e}")
-        notify("Fehler", str(e))
+        if laut:
+            notify("Fehler", str(e))
+        ausgang("error", "Diktat fehlgeschlagen — siehe app.log")
         if on_stop:
             on_stop()
         return None
@@ -264,8 +296,20 @@ def _restore_clipboard(data):
     write_clipboard(data)
 
 
-def _paste_at_cursor():
+def empty_hint(fehler):
+    """Kurzer Hinweis fuer die Pille, wenn nichts erkannt wurde."""
+    text = (fehler or "").lower()
+    if "aufnahme" in text and ("keine" in text or "leer" in text):
+        return "Zu kurz"
+    if "mikrofon" in text or "berechtigung" in text:
+        return "Mikrofon-Zugriff prüfen"
+    return "Mikrofon stumm?"
+
+
+def _paste_at_cursor(laut=True):
     """Fuegt den Clipboard-Inhalt am Cursor ein (⌘V).
+
+    laut=False: keine macOS-Mitteilungen — der Aufrufer zeigt das Ergebnis selbst.
 
     Erst einfuegen, dann bei Misserfolg nach dem Grund fragen — nicht umgekehrt.
     AXIsProcessTrusted liefert innerhalb eines laufenden Prozesses einen
@@ -287,15 +331,18 @@ def _paste_at_cursor():
         # klemmt — und mit ihm der Zustand "processing", der jedes weitere
         # Diktat aussperrt.
         log(f"Einfuegen abgebrochen — osascript nach {OSASCRIPT_TIMEOUT}s ohne Antwort")
-        notify("Text im Clipboard", "Einfügen hängt — bitte ⌘V drücken")
+        if laut:
+            notify("Text im Clipboard", "Einfügen hängt — bitte ⌘V drücken")
         return False
     except OSError as e:
         log(f"Einfuegen fehlgeschlagen: {type(e).__name__}: {e}")
-        notify("Text im Clipboard", "Einfügen nicht möglich — bitte ⌘V drücken")
+        if laut:
+            notify("Text im Clipboard", "Einfügen nicht möglich — bitte ⌘V drücken")
         return False
 
     if res.returncode == 0:
-        notify("Diktat", "Text eingefuegt!")
+        if laut:
+            notify("Diktat", "Text eingefuegt!")
         subprocess.Popen(["afplay", "/System/Library/Sounds/Purr.aiff"])
         return True
 
@@ -303,10 +350,9 @@ def _paste_at_cursor():
     trusted = permissions.is_trusted()
     log(f"Einfuegen fehlgeschlagen (exit {res.returncode}, trusted={trusted}): {detail or '—'}")
 
-    if not trusted:
-        notify("Text im Clipboard", "Bedienungshilfen fehlen — bitte ⌘V drücken")
-    else:
-        notify("Text im Clipboard", "Einfügen abgelehnt — bitte ⌘V drücken")
+    if laut:
+        grund = "Bedienungshilfen fehlen" if not trusted else "Einfügen abgelehnt"
+        notify("Text im Clipboard", f"{grund} — bitte ⌘V drücken")
     return False
 
 

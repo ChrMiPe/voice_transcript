@@ -31,6 +31,8 @@ from voice_transcript.config import (
     PID_FILE,
     YAP_LOCALE,
     YAP_PATH,
+    keep_recordings,
+    llm_enabled,
     load_settings,
 )
 from voice_transcript.llm_server import SOCKET_PATH
@@ -78,6 +80,11 @@ class _YapSession:
             os.kill(self.process.pid, signal.SIGINT)
         except OSError as e:
             log(f"SIGINT an yap (PID {self.process.pid}) fehlgeschlagen: {e}")
+
+    def level(self):
+        # yap nimmt selbst auf, an den Pegel kommen wir nicht heran. Die Anzeige
+        # zeigt dann eine ruhige Bewegung statt eines erfundenen Ausschlags.
+        return None
 
     def result(self):
         stdout, stderr = self.process.communicate()
@@ -169,6 +176,33 @@ def unload_models():
     return antwort.get("freed_gb"), None
 
 
+def warmup_async():
+    """Laesst den Server die Modelle laden, waehrend der Nutzer noch spricht.
+
+    Laut app.log entlaedt der Server nach jeder Sitzung, fast jedes Diktat war
+    damit ein Kaltstart: gemessen 1,2 s fuer Whisper und 3,3 s fuer Gemma, und
+    zwar *nach* dem Stoppen. Beim Aufnahmestart angestossen faellt das in die Zeit,
+    in der ohnehin gesprochen wird.
+
+    Im Hintergrund und ohne Rueckmeldung: scheitert das Vorladen, laedt der Server
+    wie bisher bei der ersten echten Anfrage. Ein Server, der die Aktion noch
+    nicht kennt, behandelt sie als leere Bereinigung und antwortet ok.
+    """
+    whisper = engine() == "whisper"
+    lm = llm_enabled()
+    if not (whisper or lm) or not os.path.exists(SOCKET_PATH):
+        return
+
+    def _laden():
+        _, fehler = server_request(
+            {"action": "warmup", "whisper": whisper, "lm": lm}, timeout=LLM_TIMEOUT
+        )
+        if fehler:
+            log(f"Vorladen der Modelle fehlgeschlagen: {fehler}")
+
+    threading.Thread(target=_laden, daemon=True).start()
+
+
 def model_status():
     """Ladezustand der Modelle. Zaehlt beim Server nicht als Nutzung."""
     antwort, fehler = server_request({"action": "status"}, timeout=10)
@@ -188,34 +222,48 @@ class _WhisperSession:
         self.recorder.stop()
         self._stopped.set()
 
+    def level(self):
+        return self.recorder.level()
+
     def result(self):
         # Blockiert, bis der Nutzer stoppt — dasselbe Verhalten wie yaps
         # communicate(), damit dictate() nicht zwei Ablaeufe kennen muss.
         self._stopped.wait()
 
+        ergebnis = (None, "Keine Aufnahme entstanden")
         try:
-            if not self.recorder.has_audio():
-                return None, "Keine Aufnahme entstanden"
-
-            text, fehler = _server_transcribe(self.recorder.path)
-            if fehler is None and text:
-                return text, None
-
-            # Ein leeres Ergebnis zaehlt wie ein Fehler und loest denselben
-            # Rueckfall aus. Genau das war noetig: ein Server, der die
-            # Transkriptions-Anfrage noch nicht kennt, antwortet mit ok und leerem
-            # Text — ohne diese Zeile sah das nach „nichts gesagt" aus und der
-            # Rueckfall lief nie an.
-            fehler = fehler or "Server lieferte keinen Text (zu alt?)"
-
-            # Stufe 1: dieselbe Aufnahme, andere Engine. Nichts wiederholen.
-            log(f"Whisper nicht nutzbar ({fehler}) — weiche auf yap transcribe aus")
-            text, yap_fehler = _yap_transcribe_file(self.recorder.path)
-            if yap_fehler:
-                return None, f"{fehler} / {yap_fehler}"
-            return (text, None) if text else (None, "Kein Text erkannt")
+            ergebnis = self._erkennen()
+            return ergebnis
         finally:
-            self.recorder.cleanup()
+            # Fuer den Modellvergleich behalten (Einstellung, Voreinstellung aus) —
+            # sonst wie bisher loeschen.
+            if keep_recordings() and self.recorder.has_audio():
+                self.recorder.keep(ergebnis[0])
+            else:
+                self.recorder.cleanup()
+
+    def _erkennen(self):
+        """Transkription mit Rueckfall auf yap. Rueckgabe: (text, fehler)."""
+        if not self.recorder.has_audio():
+            return None, "Keine Aufnahme entstanden"
+
+        text, fehler = _server_transcribe(self.recorder.path)
+        if fehler is None and text:
+            return text, None
+
+        # Ein leeres Ergebnis zaehlt wie ein Fehler und loest denselben
+        # Rueckfall aus. Genau das war noetig: ein Server, der die
+        # Transkriptions-Anfrage noch nicht kennt, antwortet mit ok und leerem
+        # Text — ohne diese Zeile sah das nach „nichts gesagt" aus und der
+        # Rueckfall lief nie an.
+        fehler = fehler or "Server lieferte keinen Text (zu alt?)"
+
+        # Stufe 1: dieselbe Aufnahme, andere Engine. Nichts wiederholen.
+        log(f"Whisper nicht nutzbar ({fehler}) — weiche auf yap transcribe aus")
+        text, yap_fehler = _yap_transcribe_file(self.recorder.path)
+        if yap_fehler:
+            return None, f"{fehler} / {yap_fehler}"
+        return (text, None) if text else (None, "Kein Text erkannt")
 
 
 def _start_whisper():
@@ -263,6 +311,17 @@ def start():
 
         _active = session
     return session, benutzt
+
+
+def active_level():
+    """Pegel der laufenden Aufnahme (0..1), oder None."""
+    session = _active
+    if session is None:
+        return None
+    try:
+        return session.level()
+    except Exception:
+        return None
 
 
 def stop_active():

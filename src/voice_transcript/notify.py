@@ -1,4 +1,5 @@
 import subprocess
+import threading
 
 # Text als Argument statt in den Script-Body: seit Fehlermeldungen von yap in
 # Benachrichtigungen landen, kann der Inhalt Anfuehrungszeichen, Backslashes
@@ -17,7 +18,7 @@ end run\
 NOTIFY_TIMEOUT = 10
 
 
-def notify(title, message):
+def _zeigen(title, message):
     try:
         subprocess.run(
             ["osascript", "-e", _SCRIPT, str(message), str(title)],
@@ -26,3 +27,16 @@ def notify(title, message):
         )
     except (OSError, subprocess.SubprocessError):
         pass  # Eine verschluckte Benachrichtigung darf nichts abbrechen.
+
+
+def notify(title, message):
+    """Zeigt eine Mitteilung, ohne darauf zu warten.
+
+    Frueher wartete der Aufrufer auf osascript, gemessen ~0,1 s pro Meldung. Im
+    Diktat-Pfad lag eine davon *vor* dem Aufnahmestart („Starte Diktat…"), die
+    ersten Silben fielen also in eine Luecke, in der noch nicht aufgenommen wurde.
+
+    Kein Daemon-Thread: beim Einzelaufruf ueber die Kommandozeile soll die letzte
+    Meldung noch erscheinen, bevor der Prozess endet.
+    """
+    threading.Thread(target=_zeigen, args=(title, message)).start()

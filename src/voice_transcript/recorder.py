@@ -14,7 +14,7 @@ import os
 import tempfile
 
 from voice_transcript.applog import log
-from voice_transcript.config import MIN_AUDIO_BYTES
+from voice_transcript.config import MIN_AUDIO_BYTES, RECORDINGS_DIR
 
 # Whisper erwartet 16 kHz Mono — direkt so aufnehmen erspart das Umrechnen.
 SAMPLE_RATE = 16000
@@ -37,6 +37,27 @@ def _settings():
         AVLinearPCMBitDepthKey: 16,
         AVLinearPCMIsFloatKey: False,
     }
+
+
+# Unterhalb davon gilt der Pegel als Stille. AVAudioRecorder liefert dBFS von -160
+# bis 0; Sprache am eingebauten Mikrofon liegt etwa bei -35 bis -10, das
+# Raumrauschen bei -60 bis -50. Mit -50 als Grenze kam leise Sprache nur auf 30 %.
+LEVEL_FLOOR_DB = -55.0
+
+
+def level_from_db(db):
+    """dBFS auf 0..1, so dass Sprache den Ausschlag fuellt und Rauschen ruht.
+
+    Linear in dB, nicht in Amplitude: in Amplitude bliebe normale Sprache bei
+    wenigen Prozent und die Balken bewegten sich kaum.
+    """
+    try:
+        db = float(db)
+    except (TypeError, ValueError):
+        return 0.0
+    if db != db:  # NaN
+        return 0.0
+    return max(0.0, min(1.0, (db - LEVEL_FLOOR_DB) / -LEVEL_FLOOR_DB))
 
 
 class Recorder:
@@ -62,6 +83,9 @@ class Recorder:
         )
         if recorder is None:
             return f"Recorder nicht anlegbar: {error}"
+        # Fuer den Pegel in Pille und Panel. Kostet nichts Messbares: AVFoundation
+        # fuehrt die Werte ohnehin, abgefragt werden sie nur bei offener Anzeige.
+        recorder.setMeteringEnabled_(True)
         if not recorder.prepareToRecord():
             return "Recorder nicht vorbereitbar (Mikrofon belegt?)"
         if not recorder.record():
@@ -74,6 +98,17 @@ class Recorder:
     @property
     def is_recording(self):
         return self._recorder is not None and bool(self._recorder.isRecording())
+
+    def level(self):
+        """Aktueller Pegel zwischen 0 und 1, oder None ohne laufende Aufnahme."""
+        rec = self._recorder
+        if rec is None:
+            return None
+        try:
+            rec.updateMeters()
+            return level_from_db(rec.averagePowerForChannel_(0))
+        except Exception:
+            return None
 
     def stop(self):
         if self._recorder is not None:
@@ -92,6 +127,27 @@ class Recorder:
             return os.path.getsize(self.path) >= MIN_AUDIO_BYTES
         except OSError:
             return False
+
+    def keep(self, roh_text):
+        """Legt die Aufnahme fuer den Modellvergleich ab statt sie zu loeschen.
+
+        <zeit>.wav plus <zeit>.roh.txt mit dem, was die Erkennung daraus machte.
+        Die korrigierte Fassung legt man als <zeit>.txt daneben — erst dann zaehlt
+        die Aufnahme im Pruefstand (bench/).
+        """
+        import shutil
+        from datetime import datetime
+
+        stempel = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        try:
+            os.makedirs(RECORDINGS_DIR, exist_ok=True)
+            ziel = os.path.join(RECORDINGS_DIR, f"{stempel}.wav")
+            shutil.move(self.path, ziel)
+            with open(os.path.join(RECORDINGS_DIR, f"{stempel}.roh.txt"), "w", encoding="utf-8") as f:
+                f.write((roh_text or "").strip() + "\n")
+        except OSError as e:
+            log(f"Aufnahme nicht ablegbar: {e}")
+            self.cleanup()
 
     def cleanup(self):
         try:

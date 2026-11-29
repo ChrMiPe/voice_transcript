@@ -15,6 +15,7 @@ from voice_transcript.applog import log
 from voice_transcript.cleanup import strip_prompt_markers
 from voice_transcript.glossary import prompt_section, whisper_prompt
 from voice_transcript.config import (
+    LOOKUP_DRAFT_TOKENS,
     MIN_LENGTH_RATIO,
     MLX_MAX_TOKENS,
     MLX_MODEL,
@@ -57,6 +58,118 @@ _DENKEN = re.compile(r"<think>.*?</think>|<\|channel>.*?<channel\|>", re.DOTALL)
 
 def strip_thinking(text):
     return _DENKEN.sub("", text).strip()
+
+
+# ─── Prompt-Lookup-Dekodieren ───
+#
+# Bereinigen heisst meist abschreiben: in 12 von 20 Diktaten der Historie gab das
+# Modell den Text wortgleich zurueck. Statt Token fuer Token zu raten, schlaegt der
+# Server die naechsten Tokens direkt aus dem Diktat vor, und das Modell prueft alle
+# in einem Rechenschritt. Passt ein Vorschlag nicht, gilt ab dort die Vorhersage
+# des Modells, und der Cache wird um die verworfenen Tokens zurueckgespult.
+#
+# Damit das Zurueckspulen geht, braucht Gemma 4 einen anderen Cache: seine 20
+# Gleitfenster-Schichten (512 Tokens) nutzen in mlx-lm einen RotatingKVCache, und
+# der ist nicht mehr zurueckspulbar, sobald er einmal uebergelaufen ist — bei 520
+# Tokens System-Prompt also schon vor dem ersten Wort. Das war vermutlich auch der
+# Grund, warum spekulatives Dekodieren mit Gemma im Oktober die Ausgabe veraendert
+# hat. Ein unbegrenzter Cache mit Fenster-Maske rechnet dasselbe und laesst sich
+# jederzeit kuerzen.
+
+def find_draft(context, source, pointer, k):
+    """Die naechsten k Tokens der Quelle, die auf das Ende von `context` folgen.
+
+    Gesucht wird das laengste passende Endstueck (3, 2, dann 1 Token), zuerst ab
+    `pointer` — die Ausgabe laeuft der Quelle meist der Reihe nach hinterher —,
+    dann ueberall. Rueckgabe: (vorschlag, position_hinter_dem_treffer).
+    """
+    for g in (3, 2, 1):
+        if len(context) < g:
+            continue
+        ende = context[-g:]
+        for start in (pointer, 0):
+            for i in range(max(start - g, 0), len(source) - g + 1):
+                if source[i:i + g] == ende:
+                    return source[i + g:i + g + k], i + g
+    return [], pointer
+
+
+_WINDOWED_CACHE = None
+
+
+def _windowed_cache_class():
+    """KVCache, bei dem die Maske das Gleitfenster durchsetzt — auch bei N == 1.
+
+    Erst bei Bedarf gebaut: die App importiert dieses Modul ohne mlx.
+    """
+    global _WINDOWED_CACHE
+    if _WINDOWED_CACHE is None:
+        from mlx_lm.models.base import create_causal_mask
+        from mlx_lm.models.cache import KVCache
+
+        class WindowedKVCache(KVCache):
+            def __init__(self, window):
+                super().__init__()
+                self.window = window
+
+            def make_mask(self, N, window_size=None, return_array=False, **kw):
+                fenster = window_size or self.window
+                if fenster and self.offset + N > fenster:
+                    return create_causal_mask(N, self.offset, window_size=fenster)
+                return super().make_mask(N, window_size=window_size,
+                                         return_array=return_array, **kw)
+
+        _WINDOWED_CACHE = WindowedKVCache
+    return _WINDOWED_CACHE
+
+
+def make_exact_cache(model):
+    """Cache-Liste wie make_prompt_cache, aber ueberall zurueckspulbar."""
+    from mlx_lm.models.cache import RotatingKVCache, make_prompt_cache
+
+    klasse = _windowed_cache_class()
+    return [klasse(c.max_size) if isinstance(c, RotatingKVCache) else c
+            for c in make_prompt_cache(model)]
+
+
+def lookup_decode(model, cache, prompt_ids, source_ids, max_tokens, eos_ids, k):
+    """Gierig dekodieren mit Vorschlaegen aus source_ids.
+
+    cache enthaelt bereits alles vor prompt_ids. Rueckgabe: (tokens, am_ende),
+    am_ende False heisst: an max_tokens gestossen, die Ausgabe ist abgeschnitten.
+    """
+    import mlx.core as mx
+
+    if len(prompt_ids) > 1:
+        model(mx.array(prompt_ids[:-1])[None], cache=cache)
+    letztes = prompt_ids[-1]
+    aus = []
+    zeiger = 0
+    while len(aus) < max_tokens:
+        if aus:
+            vorschlag, pos = find_draft(aus, source_ids, zeiger, k)
+        else:
+            vorschlag, pos = list(source_ids[:k]), 0
+        vorschlag = vorschlag[:max(0, max_tokens - len(aus) - 1)]
+
+        logits = model(mx.array([letztes] + vorschlag)[None], cache=cache)
+        vorhersage = mx.argmax(logits[0], axis=-1).tolist()
+
+        n = 0
+        while n < len(vorschlag) and vorschlag[n] == vorhersage[n]:
+            n += 1
+        if len(vorschlag) > n:
+            for c in cache:
+                c.trim(len(vorschlag) - n)
+        if n:
+            zeiger = pos + n
+
+        for t in vorschlag[:n] + [vorhersage[n]]:
+            if t in eos_ids:
+                return aus, True
+            aus.append(t)
+        letztes = aus[-1]
+    return aus, False
 
 
 def drop_invented_ending(ergebnis, samples, rate):
@@ -122,7 +235,13 @@ class LLMServer:
         self.tokenizer = None
         self.sampler = None
         self._lock = threading.Lock()
+        # Ein fester Thread fuer alle MLX-Arbeit, siehe _auf_mlx().
+        self._mlx = None
         self._last_used = time.monotonic()
+        # Vorberechneter System-Prompt (KV-Cache) und der Text, aus dem er entstand.
+        # Siehe _prefix_cache().
+        self._prefix = None
+        self._prefix_kv = None
 
     def load_model(self):
         """Laedt das Sprachmodell, falls noetig. Mehrfachaufruf ist harmlos."""
@@ -154,6 +273,8 @@ class LLMServer:
             self.model = None
             self.tokenizer = None
             self.sampler = None
+            self._prefix = None
+            self._prefix_kv = None
 
             halter = _whisper_holder()
             if halter is not None:
@@ -184,6 +305,24 @@ class LLMServer:
             return MODEL_IDLE_TIMEOUT
         return max(0, wert)
 
+    def _auf_mlx(self, fn, *args, **kwargs):
+        """Fuehrt fn auf dem einen MLX-Thread aus und wartet auf das Ergebnis.
+
+        MLX bindet Arrays an den Stream des Threads, in dem sie entstehen. Jede
+        Verbindung bekommt hier einen eigenen Thread — solange ein Modell im selben
+        Thread geladen und benutzt wurde, fiel das nicht auf. Mit dem Vorladen
+        entstanden die Modelle in einem Thread und wurden im naechsten benutzt:
+        „There is no Stream(gpu, 1) in current thread", Whisper und die Bereinigung
+        scheiterten, und die App wich auf yap und den langsamen Einzelprozess aus.
+        Ein einziger Thread fuer alles beendet das grundsaetzlich.
+        """
+        if self._mlx is None:
+            import concurrent.futures
+
+            self._mlx = concurrent.futures.ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="mlx")
+        return self._mlx.submit(fn, *args, **kwargs).result()
+
     def _idle_watchdog(self):
         """Entlaedt die Modelle nach Untaetigkeit.
 
@@ -200,9 +339,44 @@ class LLMServer:
             if time.monotonic() - self._last_used < grenze:
                 continue
             try:
-                self.unload_models()
+                self._auf_mlx(self.unload_models)
             except Exception as e:
                 log(f"Entladen fehlgeschlagen: {type(e).__name__}: {e}")
+
+    def _load_whisper(self):
+        """Laedt Whisper in mlx_whispers Modell-Halter, ohne etwas zu transkribieren."""
+        import mlx.core as mx
+        from mlx_whisper.transcribe import ModelHolder
+
+        # Dieselben Argumente wie transcribe() unten (fp16=True): sonst laedt der
+        # erste echte Aufruf das Modell ein zweites Mal.
+        ModelHolder.get_model(WHISPER_MODEL, mx.float16)
+
+    def warmup(self, whisper=True, lm=True):
+        """Laedt die Modelle vorab, waehrend der Nutzer noch spricht.
+
+        Die App ruft das beim Start der Aufnahme. Laut app.log ist bei diesem
+        Nutzungsmuster fast jedes Diktat das erste nach dem Entladen: ohne Vorladen
+        kamen nach dem Stoppen gemessen 1,2 s fuer Whisper und 3,3 s fuer Gemma
+        dazu.
+
+        Zwei getrennte Sperr-Abschnitte, Whisper zuerst: bei einem kurzen Diktat
+        kommt die Transkription, waehrend Gemma noch laedt — sie soll dann nicht
+        auf das Sprachmodell warten, das sie gar nicht braucht.
+        """
+        self._last_used = time.monotonic()
+        if whisper:
+            with self._lock:
+                try:
+                    self._load_whisper()
+                except Exception as e:
+                    log(f"Whisper-Vorladen fehlgeschlagen: {type(e).__name__}: {e}")
+        if lm:
+            with self._lock:
+                self.load_model()
+                prefix = self._prompt_prefix()
+                if prefix:
+                    self._prefix_cache(prefix)
 
     def transcribe(self, wav_path):
         """Transkribiert eine WAV-Datei mit Whisper. Rueckgabe: (text, fehler).
@@ -271,52 +445,100 @@ class LLMServer:
         budget = int(prompt_tokens * TOKEN_BUDGET_FACTOR) + TOKEN_BUDGET_MARGIN
         return min(budget, MLX_MAX_TOKENS)
 
+    def _render_prompt(self, text):
+        # Glossar bei jeder Anfrage frisch: so wirkt eine Aenderung an
+        # glossary.json sofort, ohne den Server neu zu starten.
+        messages = [
+            {"role": "system", "content": SYSTEM_PROMPT + prompt_section()},
+            {"role": "user", "content": USER_TEMPLATE.format(text=text)},
+        ]
+        return self.tokenizer.apply_chat_template(
+            messages, add_generation_prompt=True, tokenize=False,
+            enable_thinking=False,
+        )
+
+    def _prompt_prefix(self):
+        """Der Teil des Prompts, der bei jedem Diktat gleich ist.
+
+        Alles bis zum Beginn des Transkripts: Chat-Rahmen, System-Prompt, Glossar.
+        Ermittelt mit einem Platzhalter statt am echten Text, und von hinten —
+        der System-Prompt enthaelt im Beispiel selbst eine <transkript>-Markierung,
+        und ein Diktat koennte eine enthalten.
+
+        None, wenn sich der Teil nicht abgrenzen laesst (etwa weil ein Chat-Template
+        die Markierung umschreibt) — dann laeuft die Bereinigung wie frueher ohne
+        Cache, statt zu scheitern.
+        """
+        probe = self._render_prompt("")
+        stelle = probe.rfind(USER_TEMPLATE.split("{text}")[0])
+        return probe[:stelle] if stelle > 0 else None
+
+    def _prefix_cache(self, prefix):
+        """KV-Cache des System-Prompts als Kopie — vorberechnet und wiederverwendet.
+
+        Der System-Prompt samt Glossar sind gemessen 520 Tokens, das Vorfuellen
+        kostete bei jedem Diktat rund 1 s. Jetzt nur noch einmal; neu berechnet
+        wird nur, wenn sich der Text aendert (Glossar bearbeitet) oder nach dem
+        Entladen.
+
+        Die Kopie ist noetig, weil die Generierung den Cache fortschreibt. Die
+        Tokens sind mit und ohne Cache identisch (gemessen an 8 Diktaten); die
+        Ausgabe kann bei gieriger Dekodierung in Einzelfaellen leicht abweichen
+        (2 von 6 Texten, gleichwertige Formulierung), weil der Prompt in zwei
+        Stuecken statt einem durchgerechnet wird. Im Betrieb wird ohnehin mit
+        Temperatur gesampelt.
+
+        Nur unter self._lock aufrufen.
+        """
+        import copy
+
+        import mlx.core as mx
+
+        if self._prefix != prefix or self._prefix_kv is None:
+            ids = self.tokenizer.encode(prefix, add_special_tokens=False)
+            # Zurueckspulbar, weil lookup_decode verworfene Vorschlaege wieder
+            # aus dem Cache nimmt.
+            cache = make_exact_cache(self.model)
+            self.model(mx.array(ids)[None], cache=cache)
+            mx.eval([c.state for c in cache])
+            self._prefix, self._prefix_kv = prefix, cache
+        return copy.deepcopy(self._prefix_kv)
+
     def generate(self, text):
         """Bereinigt den Text. Rueckgabe: (ergebnis, hinweis).
 
         `hinweis` ist None im Normalfall, sonst der Grund, warum die
         LLM-Bereinigung verworfen wurde — der Aufrufer meldet das dem Nutzer.
         """
-        from mlx_lm import stream_generate
-
         self._last_used = time.monotonic()
 
         # Laden, Prompt-Bau und Generierung liegen zusammen in der Sperre. Laed man
-        # davor, kann ein Entladen dazwischenfunken und stream_generate bekommt
+        # davor, kann ein Entladen dazwischenfunken und die Generierung bekommt
         # None statt eines Modells.
         with self._lock:
             # Nach dem Entladen hier wieder hochfahren — kostet gemessen 2,1 s.
             self.load_model()
 
-            # Glossar bei jeder Anfrage frisch: so wirkt eine Aenderung an
-            # glossary.json sofort, ohne den Server neu zu starten.
-            messages = [
-                {"role": "system", "content": SYSTEM_PROMPT + prompt_section()},
-                {"role": "user", "content": USER_TEMPLATE.format(text=text)},
-            ]
-            prompt = self.tokenizer.apply_chat_template(
-                messages, add_generation_prompt=True, tokenize=False,
-                enable_thinking=False,
-            )
+            prompt = self._render_prompt(text)
+            prefix = self._prompt_prefix()
+            if prefix and prompt.startswith(prefix):
+                cache = self._prefix_cache(prefix)
+                prompt_ids = self.tokenizer.encode(prompt[len(prefix):], add_special_tokens=False)
+            else:
+                cache = make_exact_cache(self.model)
+                bos = getattr(self.tokenizer, "bos_token", None)
+                prompt_ids = self.tokenizer.encode(
+                    prompt, add_special_tokens=bos is None or not prompt.startswith(bos))
             max_tokens = self._token_budget(text)
+            quelle = self.tokenizer.encode(text, add_special_tokens=False)
 
-            # stream_generate statt generate(): nur der Stream liefert finish_reason.
-            # Ohne den war nicht zu erkennen, ob das Modell fertig war oder ans Limit
-            # gestossen ist — ein abgeschnittener Satz sieht wie ein fertiger aus.
-            chunks = []
-            last = None
-            for response in stream_generate(
-                self.model,
-                self.tokenizer,
-                prompt=prompt,
-                max_tokens=max_tokens,
-                sampler=self.sampler,
-            ):
-                chunks.append(response.text)
-                last = response
-            raw = "".join(chunks)
+            # Wie frueher mit stream_generate muss erkennbar bleiben, ob das Modell
+            # fertig war oder ans Limit gestossen ist — ein abgeschnittener Satz
+            # sieht wie ein fertiger aus.
+            tokens, am_ende = self._decode(cache, prompt_ids, quelle, max_tokens)
+            raw = self.tokenizer.decode(tokens)
 
-        truncated = last is not None and last.finish_reason == "length"
+        truncated = not am_ende
         # Vor den Pruefungen, nicht danach: eine Ausgabe, die nur aus den
         # Markierungen besteht, soll als „leer" gelten und den Rohtext ziehen.
         result = strip_prompt_markers(strip_thinking(raw))
@@ -324,7 +546,7 @@ class LLMServer:
         if truncated:
             # Ein halber Satz ist schlimmer als ein unbereinigter ganzer.
             log(
-                f"LLM-Ausgabe am Limit abgeschnitten ({last.generation_tokens}/"
+                f"LLM-Ausgabe am Limit abgeschnitten ({len(tokens)}/"
                 f"{max_tokens} Tokens) — nehme den unbereinigten Text"
             )
             return text, "Text zu lang für die LLM-Bereinigung"
@@ -343,6 +565,12 @@ class LLMServer:
             return text, "LLM-Ergebnis verworfen (zu kurz)"
 
         return result, None
+
+    def _decode(self, cache, prompt_ids, source_ids, max_tokens):
+        """Gierig mit Prompt-Lookup. Rueckgabe: (tokens, am_ende)."""
+        eos = getattr(self.tokenizer, "eos_token_ids", None) or [self.tokenizer.eos_token_id]
+        return lookup_decode(self.model, cache, prompt_ids, source_ids, max_tokens,
+                             set(eos), LOOKUP_DRAFT_TOKENS)
 
     def handle_client(self, conn):
         try:
@@ -369,14 +597,23 @@ class LLMServer:
             action = request.get("action", "polish")
 
             if action == "unload":
-                frei = self.unload_models()
+                frei = self._auf_mlx(self.unload_models)
                 response = {"ok": True, "result": "", "freed_gb": round(frei, 2)}
+            elif action == "warmup":
+                # Zwei Auftraege statt einem: kommt waehrend des Whisper-Ladens eine
+                # Transkription, reiht sie sich vor dem Sprachmodell ein und wartet
+                # nicht auf etwas, das sie nicht braucht.
+                if request.get("whisper", True):
+                    self._auf_mlx(self.warmup, whisper=True, lm=False)
+                if request.get("lm", True):
+                    self._auf_mlx(self.warmup, whisper=False, lm=True)
+                response = {"ok": True, "result": ""}
             elif action == "status":
                 response = {"ok": True, "result": "", "loaded": self.models_loaded(),
                             "idle_seconds": round(time.monotonic() - self._last_used),
                             "idle_timeout": self._idle_timeout()}
             elif action == "transcribe":
-                text, fehler = self.transcribe(request.get("path", ""))
+                text, fehler = self._auf_mlx(self.transcribe, request.get("path", ""))
                 if fehler:
                     response = {"result": "", "ok": False, "error": fehler}
                 else:
@@ -386,7 +623,7 @@ class LLMServer:
                 if not text:
                     response = {"result": "", "ok": True}
                 else:
-                    result, notice = self.generate(text)
+                    result, notice = self._auf_mlx(self.generate, text)
                     response = {"result": result, "ok": True, "notice": notice}
 
         except Exception as e:
