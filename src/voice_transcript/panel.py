@@ -221,6 +221,25 @@ def _draw_copy_icon(x, y, farbe):
     hinten.stroke()
 
 
+def _draw_book(x, y, farbe):
+    """Aufgeschlagenes Buch, 12 x 12, wie im Entwurf."""
+    farbe.set()
+    for aussen in (1.5, 10.5):
+        seite = NSBezierPath.bezierPath()
+        seite.moveToPoint_((x + aussen, y + 2.2))
+        seite.curveToPoint_controlPoint1_controlPoint2_(
+            (x + 6, y + 2.6), (x + aussen + (1.6 if aussen < 6 else -1.6), y + 1.6),
+            (x + aussen + (3.1 if aussen < 6 else -3.1), y + 1.7))
+        seite.lineToPoint_((x + 6, y + 10.6))
+        seite.curveToPoint_controlPoint1_controlPoint2_(
+            (x + aussen, y + 10.2), (x + 6 + (-1.4 if aussen < 6 else 1.4), y + 9.7),
+            (x + aussen + (1.4 if aussen < 6 else -1.4), y + 9.6))
+        seite.closePath()
+        seite.setLineWidth_(1.1)
+        seite.setLineJoinStyle_(1)
+        seite.stroke()
+
+
 class _Flipped(NSView):
     """View mit Ursprung oben links — ein Panel liest man von oben nach unten."""
 
@@ -556,7 +575,16 @@ class _Footer(NSView):
     def mouseDown_(self, _event):
         pass
 
-    def mouseUp_(self, _event):
+    def mouseUp_(self, event):
+        # Der Glossar-Knopf rechts hat Vorrang; der Rest der Zeile loest die
+        # Aktion des Zustands aus (Bedienungshilfen oeffnen).
+        rect = getattr(self, "glossar_rect", None)
+        if rect is not None and event is not None:
+            punkt = self.convertPoint_fromView_(event.locationInWindow(), None)
+            if NSPointInRect(punkt, rect):
+                if self.on_glossary is not None:
+                    self.on_glossary()
+                return
         if self.status.get("action") and self.on_action is not None:
             self.on_action(self.status["action"])
 
@@ -577,21 +605,39 @@ class _Footer(NSView):
         TONE_COLORS.get(ton, NSColor.systemGreenColor)().set()
         NSBezierPath.bezierPathWithOvalInRect_(NSMakeRect(6, mitte - 3.5, 7, 7)).fill()
 
-        # Chips von rechts, der Text bekommt den Rest.
+        # Rechts der Einstieg ins Glossar: Buch und Anzahl. In Ruhe ausgeschrieben,
+        # waehrend eines Diktats nur die Zahl — der Zustand braucht dann den Platz.
         rx = w - 4
-        for chip in reversed(self.status.get("chips") or []):
-            s = _attr(chip, 11, NSColor.secondaryLabelColor())
-            cw = s.size().width + 14
-            rx -= cw
-            _subtle(self).set()
-            _round_rect(rx, mitte - 9, cw, 18, 5).fill()
-            _draw_line(s, rx + 7, mitte)
-            rx -= 6
-
+        self.glossar_rect = None
+        anzahl = self.status.get("glossary")
         farbe = (NSColor.systemOrangeColor() if ton == "warn"
                  else NSColor.secondaryLabelColor())
         text = _attr(self.status.get("text", ""), 12, farbe)
-        _draw_line(text, 21, mitte, max(0, rx - 21 - 4))
+        chips = self.status.get("chips") or []
+        leise = _attr(" · " + " · ".join(chips), 12, NSColor.tertiaryLabelColor()) if chips else None
+        if anzahl is not None:
+            # Ausgeschrieben nur, wenn links trotzdem alles ganz passt — eine
+            # abgeschnittene Warnung waere schlimmer als ein knapper Knopf.
+            lang = _attr(f"{anzahl} Begriffe", 11, NSColor.labelColor())
+            links = text.size().width + (leise.size().width if leise else 0)
+            passt = 21 + links + 8 + (8 + 12 + 5 + lang.size().width + 8) <= w - 4
+            s = lang if passt else _attr(str(anzahl), 11, NSColor.labelColor())
+            cw = 8 + 12 + 5 + s.size().width + 8
+            rx -= cw
+            self.glossar_rect = NSMakeRect(rx, mitte - 11, cw, 22)
+            _subtle(self).set()
+            _round_rect(rx, mitte - 11, cw, 22, 6).fill()
+            _draw_book(rx + 8, mitte - 6, NSColor.labelColor())
+            _draw_line(s, rx + 8 + 12 + 5, mitte)
+            rx -= 8
+
+        # Links der Zustand, die Modelle gedaempft dahinter — nur, wenn sie ganz passen.
+        x = 21
+        frei = max(0, rx - x)
+        breite = min(text.size().width, frei)
+        _draw_line(text, x, mitte, breite)
+        if leise is not None and breite + leise.size().width <= frei:
+            _draw_line(leise, x + breite, mitte, frei - breite)
 
 
 # ─────────────────────────── Panel-Inhalt ───────────────────────────
@@ -632,7 +678,9 @@ class PanelController(NSViewController):
 
         self.footer = _Footer.alloc().initWithFrame_(NSMakeRect(PAD, FOOTER_Y, INNER, FOOTER_H - 6))
         self.footer.status = {}
+        self.footer.glossar_rect = None
         self.footer.on_action = self._status_aktion
+        self.footer.on_glossary = self._glossar_geklickt
         root.addSubview_(self.footer)
 
         self.setView_(root)
@@ -708,6 +756,10 @@ class PanelController(NSViewController):
     @objc.python_method
     def _primaer_geklickt(self):
         self.delegate.panel_toggle_dictation()
+
+    @objc.python_method
+    def _glossar_geklickt(self):
+        self.delegate.panel_open_glossary()
 
     @objc.python_method
     def _status_aktion(self, aktion):

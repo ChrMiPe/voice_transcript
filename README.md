@@ -281,7 +281,7 @@ Alles unter `~/Library/Application Support/VoiceTranscript/` (Menü → „Confi
 | Datei | Inhalt |
 |-------|--------|
 | `shortcuts.json` | Text-Shortcuts (`{"trigger": "ersetzung"}`) |
-| `glossary.json` | Fachbegriffe als Liste — phonetischer Abgleich **und** System-Prompt |
+| `glossary.json` | Fachbegriffe nach Kategorien plus ★-Liste — Whisper-Hinweis, phonetischer Abgleich und System-Prompt; bearbeitbar im Fenster „Fachbegriffe“ |
 | `settings.json` | Hotkey, `asr_engine` (`whisper`/`yap`), `model_idle_timeout` (Sekunden, 0 = nie entladen), `keep_recordings` |
 | `aufnahmen/` | nur mit „Aufnahmen für Modellvergleich behalten“: je Diktat `<zeit>.wav` + `<zeit>.roh.txt` — bleibt lokal, siehe `bench/` |
 | `history.json` | letzte 20 Diktate (Rohtext + Ergebnis + Zeitstempel) |
@@ -456,8 +456,48 @@ nichts.
 
 ## Fachvokabular
 
-Die Spracherkennung kennt kein Fachvokabular: aus „Kubernetes" wird „Kuberneetes". Dagegen wirken
-zwei Ebenen, die sich ergänzen — beide gespeist aus derselben Liste in `glossary.json`.
+Die Spracherkennung kennt kein Fachvokabular: aus „Kubernetes" wird „Kuberneetes", aus
+„Wärmepumpe" „Werbebombe". Dagegen wirken drei Ebenen — alle gespeist aus `glossary.json`:
+dem **Whisper-Hinweis**, dem **phonetischen Abgleich** und dem **System-Prompt** des LLM.
+
+### Das Glossar
+
+Mitgeliefert sind **153 Begriffe in vier Kategorien**: Energiewirtschaft, Softwareentwicklung, KI
+und Mathematik, dazu „Eigene" für alles, was man selbst ergänzt. Ausgewählt sind Wörter, die eine
+Spracherkennung verhört — Lehnwörter, lange Komposita, Fachnamen —, nicht Alltagswörter, die Whisper
+ohnehin richtig schreibt; die erhöhen nur das Risiko von Falschtreffern.
+
+**Sichtbar und bearbeitbar** im Fenster „Fachbegriffe" (`glossary_window.py`, entworfen in
+Claude Design): erreichbar über den Knopf 📖 rechts in der Fußzeile des Panels oder
+„Einstellungen → Fachbegriffe verwalten…".
+
+| Element | Funktion |
+|---|---|
+| Kategorien (links) | wechseln, `+ Kategorie`, Rechtsklick: umbenennen, löschen (Begriffe wandern nach „Eigene") |
+| Eingabefeld | neuer Begriff in die gewählte Kategorie, ↩ fügt hinzu; ein vorhandener wird gezeigt statt doppelt angelegt |
+| Suche | über alle Kategorien |
+| ★ | geht zuerst an Whisper |
+| „im Hinweis" | erreicht Whisper auch ohne Stern |
+| „kurz" | unter 6 Buchstaben: kein Lautabgleich, wirkt nur im Hinweis und in der Bereinigung |
+| ✕ | entfernen — mit ⌘Z rückgängig |
+| Leiste unten | wie voll der Whisper-Hinweis ist; orange, wenn markierte Begriffe nicht mehr hineinpassen |
+
+Jede Änderung wird sofort gespeichert und wirkt beim nächsten Diktat. Weil die App nur in der
+Menüleiste lebt, hat sie kein Hauptmenü — ohne das gingen ⌘C/⌘V/⌘Z in Textfeldern ins Leere; das
+Fenster legt deshalb ein unsichtbares Bearbeiten-Menü an.
+
+Format von `glossary.json` (das alte Listenformat wird weiter gelesen und landet in „Eigene"):
+
+```json
+{"kategorien": [{"name": "Energiewirtschaft", "begriffe": ["Bilanzkreis", "Wärmepumpe"]}],
+ "whisper": ["Wärmepumpe"]}
+```
+
+**Whisper-Hinweis** (`glossary.whisper_prompt`). Whisper liest nur ~700 Zeichen — bei 153 Begriffen
+passen 45. Markierte zuerst, der Rest **reihum aus allen Kategorien**, damit kein Fachgebiet leer
+ausgeht, nur weil es weiter hinten steht. Kleingeschriebenes („asynchron", „künstliche Intelligenz")
+nur mit Stern: solche Wörter kennt Whisper, und der Hinweis prägt den Stil der Ausgabe mit. Am
+Vorlese-Set: „Werbebombe" → **„Wärmepumpe"**, Fehlerrate unverändert 2,8 %.
 
 **Phonetischer Abgleich** (`glossary.py`). Verglichen wird über die **Kölner Phonetik**, das deutsche
 Gegenstück zu Soundex: ähnlich klingende Wörter bekommen denselben Code, „Kuberneetes" und
@@ -480,9 +520,18 @@ Drei Sicherungen gegen Falschtreffer, denn die Kölner Phonetik ist grob:
 - **Schreibweise muss ähneln** (`GLOSSARY_MIN_SIMILARITY`) — sonst wird aus einem Zufallstreffer ein nie gesagter Fachbegriff
 - **Bei gleichem Code gewinnt der ähnlichste Begriff** — so bleibt „idempotent" das Adjektiv und wird nicht zu „Idempotenz"
 
-**System-Prompt** (`glossary.prompt_section`). Dieselbe Liste geht ins Modell, begrenzt auf
-`GLOSSARY_PROMPT_MAX` Begriffe, mit der ausdrücklichen Auflage, keinen Begriff einzusetzen, der nicht
-gesagt wurde. Das fängt, was die Phonetik verpasst — „aktive directory" etwa, weil die Kölner Regeln
+Mit dem großen Glossar fielen drei Begriffe heraus, weil der Abgleich Alltagsdeutsch umschrieb:
+„Unit-Test" (aus „und ist", „und es"), „Branch" (aus „Branche") und „Claude" (aus „Cloud").
+Geprüft an 115 Texten mit 4.470 Wörtern — eigene Diktate, Vorlese-Transkripte, README-Prosa —, und
+`test_glossary.py` hält die Fälle fest. Übrig bleibt „durchsetzt" → „Durchsatz", das es schon mit
+dem alten Glossar gab.
+
+**System-Prompt** (`glossary.prompt_section`). Dieselbe Liste geht ins Modell, mit der
+ausdrücklichen Auflage, keinen Begriff einzusetzen, der nicht gesagt wurde. Die frühere Grenze von
+60 Begriffen ist auf 250 gestiegen: mit allen 153 setzte das LLM an 13 echten Diktaten **keinen**
+ungesagten Begriff ein, und die Laufzeit blieb gleich — der Prompt wird ohnehin einmal
+vorberechnet. Mit 60 hätte es fast nur Energie und Software gesehen. Es fängt auch, was Whisper und
+die Phonetik verpassen: aus „Netzeingelte" wurde „das Netzentgelt". Das fängt, was die Phonetik verpasst — „aktive directory" etwa, weil die Kölner Regeln
 `c` und `k` an dieser Stelle unterschiedlich codieren:
 
 ```
@@ -513,7 +562,7 @@ die in geschriebenem Deutsch nie ein Wort sind — die dürfen auch dann weg, we
 
 ```bash
 uv sync            # installiert pytest mit (Dev-Gruppe)
-uv run pytest      # 164 Tests, ~0,3 s
+uv run pytest      # 193 Tests, ~0,3 s
 ```
 
 Getestet sind die reinen Funktionen — dort, wo Regressionen die Ausgabe *lautlos*
@@ -522,7 +571,8 @@ verschlechtern:
 | Datei | Was festgehalten wird |
 |---|---|
 | `test_cleanup.py` | „das ist nicht wahr" und „ich halt das für richtig" müssen überleben |
-| `test_glossary.py` | Kölner Phonetik gegen kanonische Werte, Verhörungen, Falschtreffer, Prompt-Budget |
+| `test_glossary.py` | Kölner Phonetik gegen kanonische Werte, Verhörungen, Falschtreffer, Prompt-Budget, Kategorien, Whisper-Reihenfolge, Alltagsdeutsch mit dem mitgelieferten Glossar |
+| `test_glossary_window.py` | Hinzufügen, Doppelte, ★, Löschen mit ⌘Z, Suche, Kategorien — gegen eine temporäre Datei |
 | `test_shortcuts.py` | längere Trigger gewinnen; kaputte Datei kostet kein Diktat |
 | `test_history.py` | kaputte `history.json` verhindert den App-Start nicht |
 | `test_guards.py` | Token-Budget, Längen-Wächter, `<think>`-Blöcke |
@@ -567,6 +617,7 @@ voice_transcript/
     ├── asr.py                    # Engine-Wahl Whisper/yap, zweistufiger Rückfall
     ├── recorder.py               # Mikrofonaufnahme (AVAudioRecorder) für Whisper
     ├── panel.py                  # Popover-Panel am Statusitem (Linksklick)
+    ├── glossary_window.py        # Fenster „Fachbegriffe“ (Kategorien, Suche, ★, ⌘Z)
     ├── pill.py                   # Aufnahme-Pille (schwebendes HUD während des Diktats)
     ├── permissions.py            # Bedienungshilfen-Status abfragen und anfordern
     ├── applog.py                 # Log nach Application Support

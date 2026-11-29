@@ -20,6 +20,7 @@ a = Analysis(
         "voice_transcript.panel",
         "voice_transcript.pill",
         "voice_transcript.glossary",
+        "voice_transcript.glossary_window",
         "voice_transcript.asr",
         "voice_transcript.recorder",
         "voice_transcript.applog",

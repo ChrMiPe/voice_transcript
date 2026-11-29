@@ -10,32 +10,23 @@ from datetime import datetime
 
 import rumps
 from AppKit import (
-    NSAlert,
-    NSAlertFirstButtonReturn,
     NSApplicationWillTerminateNotification,
-    NSBezelBorder,
     NSBezierPath,
     NSColor,
     NSCompositingOperationClear,
     NSCompositingOperationSourceAtop,
-    NSFont,
     NSFontWeightRegular,
     NSGraphicsContext,
     NSImage,
     NSImageSymbolConfiguration,
     NSMakeRect,
-    NSMakeSize,
     NSRectFillUsingOperation,
-    NSScrollView,
-    NSTextView,
-    NSViewWidthSizable,
 )
 from Foundation import NSNotificationCenter, NSObject, NSOperationQueue, NSThread
 
 from voice_transcript import asr, glossary, permissions
 from voice_transcript.applog import log
 from voice_transcript.config import (
-    GLOSSARY_FILE,
     HISTORY_FILE,
     MLX_MODEL,
     MODEL_IDLE_CHOICES,
@@ -59,6 +50,7 @@ from voice_transcript.llm_server import (
 )
 from voice_transcript.main import dictate, load_history, write_clipboard
 from voice_transcript.notify import notify
+from voice_transcript.glossary_window import make_glossary_window
 from voice_transcript.panel import Panel, attach as attach_panel
 from voice_transcript.pill import ANIMATED as PILL_ANIMATED, Pill, format_done
 
@@ -271,56 +263,6 @@ ELAPSED_INTERVAL = 1
 PANEL_LABEL_CHARS = 90
 
 
-def _text_dialog(titel, hinweis, text, ok="Speichern", cancel="Abbrechen",
-                 groesse=(420, 260)):
-    """Mehrzeiliger Dialog mit *scrollbarem* Textfeld. Rueckgabe: Text oder None.
-
-    rumps.Window benutzt ein NSTextField. Das umbricht, scrollt aber nicht — bei
-    einer langen Begriffsliste kommt man an das Ende nicht heran. Hier steht deshalb
-    eine NSTextView in einer NSScrollView.
-
-    Automatische Ersetzungen sind ausgeschaltet, und das ist keine Kosmetik: die
-    Anfuehrungszeichen-Automatik macht aus geraden krumme, und die
-    Rechtschreibkorrektur verbiegt genau die Fachbegriffe, um die es hier geht.
-    """
-    scroll = NSScrollView.alloc().initWithFrame_(NSMakeRect(0, 0, *groesse))
-    scroll.setHasVerticalScroller_(True)
-    scroll.setAutohidesScrollers_(False)
-    scroll.setBorderType_(NSBezelBorder)
-
-    view = NSTextView.alloc().initWithFrame_(
-        NSMakeRect(0, 0, groesse[0], groesse[1])
-    )
-    view.setFont_(NSFont.monospacedSystemFontOfSize_weight_(12, NSFontWeightRegular))
-    view.setRichText_(False)
-    view.setAutomaticQuoteSubstitutionEnabled_(False)
-    view.setAutomaticDashSubstitutionEnabled_(False)
-    view.setAutomaticSpellingCorrectionEnabled_(False)
-    view.setAutomaticTextReplacementEnabled_(False)
-    view.setString_(text)
-    view.setMinSize_(NSMakeSize(0, groesse[1]))
-    view.setVerticallyResizable_(True)
-    view.setHorizontallyResizable_(False)
-    view.setAutoresizingMask_(NSViewWidthSizable)
-    view.textContainer().setWidthTracksTextView_(True)
-    scroll.setDocumentView_(view)
-
-    alert = NSAlert.alloc().init()
-    alert.setMessageText_(titel)
-    alert.setInformativeText_(hinweis)
-    alert.setAlertStyle_(0)
-    alert.addButtonWithTitle_(ok)
-    if cancel:
-        alert.addButtonWithTitle_(cancel)
-    alert.setAccessoryView_(scroll)
-    # Ohne das landet der Fokus auf der Taste und man muss erst ins Feld klicken.
-    alert.window().setInitialFirstResponder_(view)
-
-    if alert.runModal() != NSAlertFirstButtonReturn:
-        return None
-    return str(view.string())
-
-
 class _TerminationObserver(NSObject):
     """Ruft eine Aufraeumfunktion, wenn AppKit den Prozess beendet.
 
@@ -387,6 +329,7 @@ class VoiceTranscriptApp(rumps.App):
         # Pille (entsteht in _install_panel, wenn NSApp laeuft), Icon-Animation und
         # was Panel und Pille ueber das laufende Diktat wissen muessen.
         self._pill = None
+        self._glossary_window = None
         self._icon_timer = None
         self._icon_frame = 0
         self._attention = False
@@ -833,6 +776,12 @@ class VoiceTranscriptApp(rumps.App):
         """
         engine = engine_name(asr.engine())
         llm = llm_name() if llm_enabled() else None
+        status = self._panel_status_ohne_glossar(engine, llm)
+        # Fuer den Knopf rechts in der Fusszeile, der das Fenster „Fachbegriffe" oeffnet.
+        status["glossary"] = len(glossary.load_terms())
+        return status
+
+    def _panel_status_ohne_glossar(self, engine, llm):
 
         if self._state == "recording":
             mic = f" · {self._mic_name}" if self._mic_name else ""
@@ -840,8 +789,7 @@ class VoiceTranscriptApp(rumps.App):
         if self._state == "transcribing":
             return {"text": f"Erkennung mit {engine}", "tone": "busy", "chips": []}
         if self._state == "processing":
-            return {"text": f"Bereinigung mit {llm or 'Regex'}", "tone": "busy",
-                    "chips": [engine]}
+            return {"text": f"Bereinigung mit {llm or 'Regex'}", "tone": "busy", "chips": []}
 
         chips = [engine] + ([llm] if llm else [])
         if not permissions.is_trusted():
@@ -1006,35 +954,25 @@ class VoiceTranscriptApp(rumps.App):
         _on_main(self._update_status)
 
     def manage_glossary(self, _):
-        """Fachbegriffe bearbeiten — einer pro Zeile.
+        """Oeffnet das Fenster „Fachbegriffe".
 
-        Bis hierher gab es dafuer gar keine Oberflaeche, obwohl die Liste der
-        wirksamste Hebel im Projekt ist: sie hebt die Trefferquote bei Fachbegriffen
-        von 7/10 auf 10/10, weil sie sowohl Whispers Dekodierung vorspannt als auch
-        den phonetischen Abgleich speist.
+        Das Glossar ist der wirksamste Hebel im Projekt: es spannt Whispers
+        Dekodierung vor, speist den Lautabgleich und geht ins LLM. Bis hierher lag es
+        hinter einem Textdialog ohne Kategorien und ohne Hinweis, was Whisper davon
+        ueberhaupt erreicht.
         """
-        begriffe = glossary.load_terms()
-        text = _text_dialog(
-            "Fachbegriffe",
-            "Ein Begriff pro Zeile. Wirkt sofort, ohne Neustart.\n"
-            "Begriffe unter 6 Zeichen werden übergangen — zu kurz für den "
-            "phonetischen Abgleich.",
-            "\n".join(begriffe),
-        )
-        if text is None:
-            return
+        if self._panel is not None:
+            self._panel.close()
+        if self._glossary_window is None:
+            self._glossary_window = make_glossary_window(on_change=self._glossary_changed)
+        self._glossary_window.show()
 
-        neu = [z.strip() for z in text.splitlines() if z.strip()]
-        try:
-            with open(GLOSSARY_FILE, "w", encoding="utf-8") as f:
-                json.dump(neu, f, ensure_ascii=False, indent=2)
-        except OSError as e:
-            log(f"Glossar nicht schreibbar: {e}")
-            notify("Fachbegriffe", "Konnte nicht gespeichert werden")
-            return
+    def _glossary_changed(self, anzahl):
+        log(f"Glossar gespeichert: {anzahl} Begriffe")
+        self._refresh_panel_status()
 
-        log(f"Glossar gespeichert: {len(neu)} Begriffe")
-        notify("Fachbegriffe", f"{len(neu)} gespeichert")
+    def panel_open_glossary(self):
+        self.manage_glossary(None)
 
     def _check_accessibility_on_launch(self):
         """Beim Start pruefen, ob am Cursor eingefuegt werden darf.

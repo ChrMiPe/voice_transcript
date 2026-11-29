@@ -146,3 +146,85 @@ def test_whisper_prompt_behaelt_die_vorderen_begriffe():
 
 def test_whisper_prompt_ohne_begriffe_ist_leer():
     assert whisper_prompt([]) == ""
+
+
+# ─── Kategorien ───
+# Das Glossar hat Kategorien und eine Liste von Begriffen, die zuerst an Whisper
+# gehen. Das alte Listenformat muss weiter laufen — bestehende Installationen
+# haben es noch.
+
+def test_altes_listenformat_landet_in_eigene():
+    g = glossary.normalize_glossary(["Kubernetes", "Lastgang"])
+    assert g["kategorien"] == [{"name": "Eigene", "begriffe": ["Kubernetes", "Lastgang"]}]
+    assert g["whisper"] == []
+
+
+def test_doppelte_und_leere_begriffe_fallen_weg():
+    g = glossary.normalize_glossary({"kategorien": [
+        {"name": "A", "begriffe": ["Kubernetes", " ", "kubernetes"]},
+        {"name": "B", "begriffe": ["KUBERNETES", "Lastgang"]},
+    ], "whisper": ["lastgang", "gibt es nicht"]})
+    assert glossary.terms_of(g) == ["Kubernetes", "Lastgang"]
+    # Der Stern folgt der Schreibweise im Glossar, Unbekanntes faellt weg.
+    assert g["whisper"] == ["Lastgang"]
+
+
+def test_speichern_und_laden(tmp_path, monkeypatch):
+    monkeypatch.setattr(glossary, "GLOSSARY_FILE", str(tmp_path / "glossary.json"))
+    glossary.save_glossary({"kategorien": [{"name": "KI", "begriffe": ["Embedding"]}],
+                            "whisper": ["Embedding"]})
+    g = glossary.load_glossary()
+    assert glossary.terms_of(g) == ["Embedding"]
+    assert g["whisper"] == ["Embedding"]
+    assert not (tmp_path / "glossary.json.tmp").exists()
+
+
+def test_whisper_reihenfolge_markierte_zuerst_dann_reihum():
+    g = glossary.normalize_glossary({"kategorien": [
+        {"name": "Energie", "begriffe": ["Bilanzkreis", "Lastgang", "Redispatch"]},
+        {"name": "KI", "begriffe": ["Embedding", "Tokenizer"]},
+    ], "whisper": ["Redispatch"]})
+    assert glossary.whisper_order(g) == ["Redispatch", "Bilanzkreis", "Embedding",
+                                         "Lastgang", "Tokenizer"]
+
+
+def test_kleingeschriebenes_nur_mit_stern_im_hinweis():
+    """„asynchron" kennt Whisper; der Hinweis praegt den Stil der Ausgabe mit."""
+    g = glossary.normalize_glossary({"kategorien": [
+        {"name": "Software", "begriffe": ["asynchron", "Kubernetes", "idempotent"]},
+    ], "whisper": ["idempotent"]})
+    assert glossary.whisper_order(g) == ["idempotent", "Kubernetes"]
+
+
+# ─── Das mitgelieferte Glossar ───
+# Mit 153 Begriffen steigt das Risiko, dass der Lautabgleich gewoehnliche Woerter
+# umschreibt. Diese Faelle sind beim Zusammenstellen aufgefallen — „Unit-Test",
+# „Branch" und „Claude" flogen deshalb raus.
+
+def _mitgeliefert():
+    import pathlib
+
+    pfad = pathlib.Path(__file__).resolve().parent.parent / "config" / "glossary.json"
+    return glossary.terms_of(glossary.normalize_glossary(json.loads(pfad.read_text(encoding="utf-8"))))
+
+
+@pytest.mark.parametrize("satz", [
+    "Das betrifft die ganze Branche und ist teuer.",
+    "Wir laufen in der Cloud und es klappt.",
+    "Das klaut uns Zeit.",
+    "Das Verfahren ist idempotent.",
+    "Die Grundlage fehlt.",
+    "Die Konferenz ist morgen.",
+    "Wir brauchen eine Lizenz.",
+])
+def test_mitgeliefertes_glossar_laesst_alltagsdeutsch_in_ruhe(satz):
+    assert correct(satz, _mitgeliefert()) == satz
+
+
+def test_mitgeliefertes_glossar_passt_in_den_whisper_hinweis():
+    from voice_transcript.config import WHISPER_PROMPT_MAX_CHARS
+
+    hinweis = whisper_prompt(glossary.whisper_order(
+        glossary.normalize_glossary(json.loads(open("config/glossary.json", encoding="utf-8").read()))))
+    assert len(hinweis) <= WHISPER_PROMPT_MAX_CHARS
+    assert "Wärmepumpe" in hinweis  # „Werbebombe" im Vorlese-Set

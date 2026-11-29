@@ -445,3 +445,19 @@ def test_vorschlag_bevorzugt_die_stelle_hinter_dem_zeiger():
 def test_ohne_treffer_kein_vorschlag():
     assert find_draft([42], [1, 2, 3], 0, 4) == ([], 0)
     assert find_draft([], [1, 2, 3], 0, 4) == ([], 0)
+
+
+# ─── Zeichensalat statt Diktat ───
+
+from voice_transcript.llm_server import drop_foreign_script  # noqa: E402
+
+
+@pytest.mark.parametrize("salat", ["예・あ •", "\ufffd\ufffd\ufffd", "・・ 。"])
+def test_zeichensalat_gilt_als_nichts_erkannt(salat):
+    """Bei Rauschen gab Whisper „예・あ •" aus — das darf nicht im Editor landen."""
+    assert drop_foreign_script(salat) == ""
+
+
+@pytest.mark.parametrize("text", ["Okay, danke.", "3,7 % mehr", "Ja", "Café — 予定 ok"])
+def test_echter_text_bleibt(text):
+    assert drop_foreign_script(text) == text

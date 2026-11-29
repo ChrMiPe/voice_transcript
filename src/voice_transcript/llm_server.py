@@ -229,6 +229,24 @@ def drop_invented_ending(ergebnis, samples, rate):
     return "".join(s["text"] for s in segmente).strip()
 
 
+_LATEIN = re.compile(r"[A-Za-zÄÖÜäöüß]")
+
+
+def drop_foreign_script(text):
+    """Leerer Text, wenn kein einziger lateinischer Buchstabe darin steht.
+
+    Bei Rauschen gibt Whisper trotz language="de" gelegentlich Zeichen anderer
+    Schriften aus — gemessen „예・あ •" auf 8 s Rauschen, in der Historie stand
+    einmal eine Zeile „����". Ein deutsches Diktat ohne einen Buchstaben ist keins;
+    leer loest es denselben Weg aus wie Stille („Nichts erkannt") statt Zeichensalat
+    einzufuegen. Gemischte Texte bleiben unangetastet.
+    """
+    if text and not _LATEIN.search(text):
+        log(f"Whisper-Ausgabe ohne lateinische Buchstaben verworfen: „{text[:40]}“")
+        return ""
+    return text
+
+
 class LLMServer:
     def __init__(self):
         self.model = None
@@ -430,7 +448,7 @@ class LLMServer:
 
         # Bleibt danach nichts uebrig, war die Aufnahme nur Stille — der leere Text
         # loest in asr.py denselben Rueckfall aus wie ein Fehler.
-        return drop_invented_ending(ergebnis, samples, rate), None
+        return drop_foreign_script(drop_invented_ending(ergebnis, samples, rate)), None
 
     def _token_budget(self, text):
         """Obergrenze fuer die Ausgabe, an der Eingabe bemessen.

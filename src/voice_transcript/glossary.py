@@ -109,25 +109,112 @@ def koelner_phonetik(wort):
     return entdoppelt[0] + "".join(z for z in entdoppelt[1:] if z != "0")
 
 
-def load_terms():
-    """Begriffsliste aus der Konfiguration. Fehler duerfen kein Diktat kosten."""
+# Ohne Kategorie angelegte Begriffe landen hier — auch die aus dem alten Format.
+DEFAULT_CATEGORY = "Eigene"
+
+
+def _leeres_glossar():
+    return {"kategorien": [], "whisper": []}
+
+
+def normalize_glossary(daten):
+    """Bringt jedes bekannte Format auf {"kategorien": [...], "whisper": [...]}.
+
+    Angenommen werden die alte Liste ["Kubernetes", ...], {"terms": [...]} und das
+    neue Format mit Kategorien. Leere und doppelte Begriffe fallen weg (der erste
+    gewinnt, ohne Ruecksicht auf Gross/Klein), "whisper" behaelt nur Begriffe, die
+    es auch gibt.
+    """
+    if isinstance(daten, list):
+        roh, whisper = [{"name": DEFAULT_CATEGORY, "begriffe": daten}], []
+    elif isinstance(daten, dict) and isinstance(daten.get("kategorien"), list):
+        roh, whisper = daten["kategorien"], daten.get("whisper") or []
+    elif isinstance(daten, dict) and isinstance(daten.get("terms"), list):
+        roh, whisper = [{"name": DEFAULT_CATEGORY, "begriffe": daten["terms"]}], []
+    else:
+        log("Glossar hat unerwartetes Format — erwartet wird eine Liste oder Kategorien")
+        return _leeres_glossar()
+
+    gesehen = set()
+    kategorien = []
+    for kat in roh:
+        if not isinstance(kat, dict):
+            continue
+        name = str(kat.get("name") or DEFAULT_CATEGORY).strip() or DEFAULT_CATEGORY
+        begriffe = []
+        for term in kat.get("begriffe") or []:
+            if not isinstance(term, str) or not term.strip():
+                continue
+            term = term.strip()
+            if term.lower() in gesehen:
+                continue
+            gesehen.add(term.lower())
+            begriffe.append(term)
+        kategorien.append({"name": name, "begriffe": begriffe})
+
+    alle = {t.lower(): t for k in kategorien for t in k["begriffe"]}
+    markiert = []
+    for term in whisper if isinstance(whisper, list) else []:
+        if isinstance(term, str) and term.strip().lower() in alle:
+            echt = alle[term.strip().lower()]
+            if echt not in markiert:
+                markiert.append(echt)
+    return {"kategorien": kategorien, "whisper": markiert}
+
+
+def load_glossary():
+    """Glossar mit Kategorien. Fehler duerfen kein Diktat kosten."""
     if not os.path.exists(GLOSSARY_FILE):
-        return []
+        return _leeres_glossar()
     try:
         with open(GLOSSARY_FILE, "r", encoding="utf-8") as f:
             daten = json.load(f)
     except (OSError, ValueError) as e:
         log(f"Glossar nicht lesbar: {type(e).__name__}: {e}")
-        return []
+        return _leeres_glossar()
+    return normalize_glossary(daten)
 
-    # Sowohl ["Kubernetes", ...] als auch {"terms": [...]} annehmen.
-    if isinstance(daten, dict):
-        daten = daten.get("terms", [])
-    if not isinstance(daten, list):
-        log("Glossar hat unerwartetes Format — erwartet wird eine Liste von Begriffen")
-        return []
 
-    return [t.strip() for t in daten if isinstance(t, str) and t.strip()]
+def save_glossary(glossar):
+    """Schreibt das Glossar — ueber eine Zwischendatei, damit ein Diktat, das gerade
+    liest, nie eine halbe Datei sieht. Rueckgabe: das gespeicherte Glossar."""
+    sauber = normalize_glossary(glossar)
+    tmp = GLOSSARY_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(sauber, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, GLOSSARY_FILE)
+    return sauber
+
+
+def terms_of(glossar):
+    """Alle Begriffe in der Reihenfolge der Kategorien."""
+    return [t for k in glossar["kategorien"] for t in k["begriffe"]]
+
+
+def load_terms():
+    """Begriffsliste aus der Konfiguration, ueber alle Kategorien."""
+    return terms_of(load_glossary())
+
+
+def whisper_order(glossar):
+    """Reihenfolge fuer den Whisper-Hinweis: markierte zuerst, dann reihum.
+
+    Whisper liest nur ~700 Zeichen. Bei einem grossen Glossar entscheidet also die
+    Reihenfolge, was ankommt. Markierte Begriffe (im Fenster mit Stern) haben
+    Vorrang; der Rest wird reihum aus den Kategorien aufgefuellt, damit kein
+    Fachgebiet leer ausgeht, nur weil es weiter hinten steht.
+    """
+    markiert = list(glossar.get("whisper") or [])
+    schon = {t.lower() for t in markiert}
+    # Kleingeschriebenes („asynchron", „künstliche Intelligenz") nur mit Stern:
+    # solche Woerter kennt Whisper ohnehin, und der Hinweis praegt den Stil der
+    # Ausgabe mit — der Platz gehoert Begriffen, die es sonst verhoert.
+    reihen = [[t for t in k["begriffe"] if t.lower() not in schon and t[:1].isupper()]
+              for k in glossar["kategorien"]]
+    reihum = []
+    for i in range(max((len(r) for r in reihen), default=0)):
+        reihum += [r[i] for r in reihen if i < len(r)]
+    return markiert + reihum
 
 
 def _index(terms):
@@ -244,28 +331,43 @@ def whisper_prompt(terms=None):
     Anfang — gemessen 8/10 Begriffe, genau wie *ohne* jeden Hinweis. Lieber weniger
     Begriffe mitschicken und das protokollieren als stumm wirkungslos werden.
     """
-    terms = load_terms() if terms is None else terms
-    if not terms:
+    if terms is None:
+        terms = whisper_order(load_glossary())
+    passend = whisper_selection(terms)
+    if not passend:
         return ""
+    if len(passend) < len(terms):
+        _kuerzung_melden(len(passend), len(terms))
+    return WHISPER_HEAD + ", ".join(passend) + WHISPER_TAIL
 
-    kopf, schluss = "Fachbegriffe: ", "."
-    budget = WHISPER_PROMPT_MAX_CHARS - len(kopf) - len(schluss)
+
+WHISPER_HEAD, WHISPER_TAIL = "Fachbegriffe: ", "."
+_gemeldet = None
+
+
+def whisper_selection(terms):
+    """Die Begriffe, die in den Whisper-Hinweis passen, in gegebener Reihenfolge."""
+    budget = WHISPER_PROMPT_MAX_CHARS - len(WHISPER_HEAD) - len(WHISPER_TAIL)
     passend, laenge = [], 0
-    for term in terms[:GLOSSARY_PROMPT_MAX]:
+    for term in terms or []:
         zusatz = len(term) + (2 if passend else 0)
         if laenge + zusatz > budget:
             break
         passend.append(term)
         laenge += zusatz
+    return passend
 
-    if not passend:
-        return ""
-    if len(passend) < len(terms):
-        log(
-            f"Whisper-Hinweis auf {len(passend)} von {len(terms)} Begriffen gekuerzt "
-            f"(Grenze {WHISPER_PROMPT_MAX_CHARS} Zeichen) — die vorderen zaehlen"
-        )
-    return kopf + ", ".join(passend) + schluss
+
+def _kuerzung_melden(passend, gesamt):
+    """Einmal pro Aenderung ins Log, nicht bei jedem Diktat."""
+    global _gemeldet
+    if _gemeldet == (passend, gesamt):
+        return
+    _gemeldet = (passend, gesamt)
+    log(
+        f"Whisper-Hinweis auf {passend} von {gesamt} Begriffen gekuerzt "
+        f"(Grenze {WHISPER_PROMPT_MAX_CHARS} Zeichen) — markierte zuerst, dann reihum"
+    )
 
 
 def prompt_section(terms=None):

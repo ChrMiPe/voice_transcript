@@ -190,9 +190,11 @@ GLOSSARY_MIN_CHARS = 6
 # kommt als „bilanz kreis" heraus.
 GLOSSARY_MAX_WORDS = 3
 GLOSSARY_MIN_SIMILARITY = 0.6
-# Ein langes Glossar frisst Prompt-Tokens und verleitet das Modell dazu, Begriffe
-# einzusetzen, die niemand gesagt hat.
-GLOSSARY_PROMPT_MAX = 60
+# Obergrenze fuer Begriffe im System-Prompt. Frueher 60, aus Sorge, das Modell
+# setze ungesagte Begriffe ein. Gemessen mit 153 Begriffen an 13 echten Diktaten:
+# kein einziger eingesetzt, Laufzeit gleich (der Prompt wird ohnehin einmal
+# vorberechnet). Mit 60 haette das LLM fast nur Energie und Software gesehen.
+GLOSSARY_PROMPT_MAX = 250
 HISTORY_FILE = os.path.join(APP_SUPPORT_DIR, "history.json")
 # Behaltene Aufnahmen fuer den Modellvergleich (bench/), nur bei keep_recordings.
 # Je Diktat <zeit>.wav und <zeit>.roh.txt (was die Erkennung daraus machte); die
