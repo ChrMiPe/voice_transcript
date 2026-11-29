@@ -16,8 +16,13 @@ _APOSTROPHE = "'’ʼ`´"
 _LOOP_MIN = 5
 
 
+# Schreibvarianten, die dasselbe Wort sind — sonst entscheidet die Formatierung
+# des Modells statt des Gehoerten. Zahlwort gegen Ziffer bleibt bewusst ein Fehler.
+_ABKUERZUNGEN = {"bzw": "beziehungsweise", "ca": "circa", "ms": "millisekunden"}
+
+
 def normalize(text):
-    text = unicodedata.normalize("NFC", text or "").lower()
+    text = unicodedata.normalize("NFC", text or "").lower().replace("%", " prozent ")
     out = []
     for ch in text:
         if ch in _APOSTROPHE:
@@ -27,7 +32,19 @@ def normalize(text):
             out.append(" ")
         else:
             out.append(ch)
-    return " ".join("".join(out).split())
+    return " ".join(_ABKUERZUNGEN.get(w, w) for w in "".join(out).split())
+
+
+def char_error_rate(reference, hypothesis):
+    """Zeichenfehlerrate ohne Leerzeichen, auf normalisierten Texten.
+
+    Unempfindlich dafuer, ob ein Modell „Viertelstunden-Raster" oder
+    „Viertelstundenraster" schreibt — die WER zaehlt das als zwei Fehler.
+    """
+    ref = reference.replace(" ", "")
+    if not ref:
+        return None
+    return jiwer.cer(ref, hypothesis.replace(" ", "")) if hypothesis.strip() else 1.0
 
 
 def word_errors(reference, hypothesis):

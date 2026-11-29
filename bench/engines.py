@@ -56,9 +56,14 @@ def _app_modules():
 
 
 def whisper_prompt(terms):
-    """Exakt der initial_prompt der App (voice_transcript.glossary.whisper_prompt, max. 700 Zeichen)."""
+    """Exakt der initial_prompt der App: dieselbe Auswahl und Reihenfolge
+    (markierte zuerst, dann reihum), max. 700 Zeichen.
+
+    `terms` bleibt nur fuer die Schnittstelle: die App baut den Hinweis aus ihrem
+    Glossar, nicht aus einer flachen Liste — und genau das soll hier gemessen werden.
+    """
     glossary, _ = _app_modules()
-    return glossary.whisper_prompt(terms) or None
+    return glossary.whisper_prompt() or None
 
 
 def glossary_terms():
@@ -74,9 +79,11 @@ def glossary_terms():
             daten = json.loads(pfad.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if isinstance(daten, dict):
-            daten = daten.get("terms", [])
-        terms = [t.strip() for t in daten if isinstance(t, str) and t.strip()]
+        # Ueber den Leser der App: altes Listenformat und Kategorien. Vorher kam
+        # beim Kategorien-Format eine leere Liste heraus — und Whisper lief im
+        # Pruefstand stumm ohne Hinweis.
+        glossary, _ = _app_modules()
+        terms = glossary.terms_of(glossary.normalize_glossary(daten))
         if terms:
             return terms, str(pfad)
     return [], None

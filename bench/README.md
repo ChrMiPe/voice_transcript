@@ -99,3 +99,17 @@ Besonderheiten:
   64 von 128 Experten beschnitten — auf Deutsch rutscht er ins Englische.
 - Der Voxtral-INT4-Build hat mlx-voxtral-Gewichtsnamen; `engines.py` benennt sie
   beim Laden um (`strict=True` prüft, dass alles ankommt).
+
+## Neu auswerten ohne Modelle
+
+Wurde frei diktiert statt vorgelesen, stimmen die Referenzen nicht. Dann `testset/<set>/NN.txt`
+korrigieren (die Vorlage bleibt als `NN.vorlage.txt`) und den Lauf neu auswerten:
+
+```bash
+uv run python auswerten.py results/<lauf>.json --set vorlesen
+```
+
+Das rechnet WER, Zeichenfehlerrate ohne Leerzeichen (unempfindlich für „Viertelstunden-Raster"
+gegen „Viertelstundenraster") und Fachwörter außerhalb des Glossars aus den gespeicherten Ausgaben
+neu. Die Normalisierung zählt „bzw."/„beziehungsweise", „ca."/„circa", „ms"/„Millisekunden" und
+„%"/„Prozent" als dasselbe.
