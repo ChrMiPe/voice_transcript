@@ -185,8 +185,9 @@ die Mitteilungen.
 
 ### Panel (Linksklick)
 
-Ein Linksklick auf das Icon öffnet ein Popover, **340 × 436 pt**, entworfen in Claude Design
-(Zeichenfläche „Panel"):
+Ein Linksklick auf das Icon öffnet das Panel, **340 × 430 pt**, entworfen in Claude Design
+(Zeichenfläche „Panel"). Es geht wie das Kontrollzentrum ohne Pfeil direkt unter der Leiste auf,
+mittig unter dem Icon und auf dem Bildschirm, auf dem geklickt wurde:
 
 ```
 ┌──────────────────────────────────────┐
@@ -216,6 +217,23 @@ findet, melden Taste und Zeilen sich als Knopf mit Beschriftung. Die ruhigen Fl�
 Chips) bestimmen Hell/Dunkel zur Zeichenzeit — eine dynamische `NSColor` verlor gemessen ihre
 Transparenz und zeichnete im Dunkelmodus deckend weiße Blöcke.
 
+Das Fenster ist ein eigenes `NSPanel` (`panel.make_panel_window`):
+
+- **`NonactivatingPanel`:** Die App, in der man schreibt, bleibt vorn. „Diktieren“ aus dem Panel
+  schreibt deshalb sicher dorthin, wo der Cursor war. Bis Dezember 2026 öffnete hier ein Fenster
+  mit Pfeil, das `activateIgnoringOtherApps_` brauchte und der App dabei den Fokus nahm. In Ruhe
+  wird das Panel Key, damit Esc ankommt. Während eines Diktats wird es nicht Key, sonst ginge das
+  ⌘V zum Einfügen ans Panel. Startet ein Diktat per Hotkey, während das Panel offen ist, geht es
+  zu.
+- **Schließen** wie bei einem Menü: Klick daneben (Fokusverlust oder ein globaler Maus-Monitor,
+  der auch Klicks in andere Menüleisten sieht), Esc, erneuter Klick aufs Icon.
+- **Aussehen:** `NSVisualEffectView` mit dem Material der Systemmenüs, 16 pt Eckenradius, eine
+  Haarlinie am Rand und 0,12 s Fade. Der Inhalt bekommt ausdrücklich die normale Hell- oder
+  Dunkel-Darstellung. Unter der Effekt-View erbte er sonst die Vibrancy-Darstellung, und die
+  Fußzeile stand dunkelgrau auf grau.
+- **Hover** in der Historie über `NSTrackingActiveAlways`, weil die App nicht aktiv wird.
+- Solange Panel oder Einstellungsmenü offen sind, ist das Icon gedrückt (`highlight_`).
+
 ### Menü (Rechtsklick)
 
 Alles, was man selten braucht, bleibt im gewohnten `NSMenu`:
@@ -233,7 +251,7 @@ Menü zusätzlich zum globalen Hotkey feuern und das Diktat doppelt starten wür
 
 Solange ein Menü am Statusitem hängt, fängt es jeden Linksklick ab und die Action der Taste feuert
 nie — für das Panel muss es also abgeklemmt werden (`panel.attach`). Der Rechtsklick hängt es kurz
-zurück, öffnet es und klemmt es wieder ab. Lässt sich das Popover nicht zeigen, fällt der Linksklick
+zurück, öffnet es und klemmt es wieder ab. Lässt sich das Panel nicht zeigen, fällt der Linksklick
 automatisch auf das Menü zurück, damit der Klick nicht ins Leere geht.
 
 Die Fußzeile im Panel und die Statuszeile im Menü zeigen, ob die LLM-Bereinigung tatsächlich
@@ -249,7 +267,8 @@ greift — ohne sie merkt man einen ausgefallenen Server nur daran, dass der Tex
 
 ### Das Menüleisten-Icon
 
-SF Symbols statt mitgelieferter Bilder — scharf in jeder Größe, Hell/Dunkel macht macOS:
+SF Symbols statt mitgelieferter Bilder. Sie sind scharf in jeder Größe, Hell und Dunkel macht
+macOS:
 
 | Zustand | Symbol | Darstellung |
 |---------|--------|-------------|
@@ -263,6 +282,21 @@ funktioniert nur, weil ein eingefärbtes SF Symbol als `template=False` zurückk
 `template=True` verwirft macOS jede Farbe. Aus demselben Grund ist das Achtung-Icon gezeichnet: der
 Handler malt das Mikrofon zur Zeichenzeit in `labelColor`, damit es trotz Farbe der Menüleiste
 folgt. Die PNGs in `assets/` bleiben als Fallback, falls das System ein Symbol nicht kennt.
+
+**Größe:** Die Symbole haben 13 pt (Skala medium), das ergibt Bilder von 16 pt Höhe. Das ist die
+Systemgröße, also dieselbe wie bei einem Symbol ohne Konfiguration. Vorher waren es 15 pt und
+19 pt Höhe, und auf einem Monitor ohne Retina (OLED mit 3440 × 1440, 1×) schnitt die Leiste
+Kapsel und Fuß des Mikrofons ab. Der Statusbutton skaliert von Haus aus nicht, er schneidet ab.
+Deshalb muss die Größe von vornherein passen, `NSImageScaleProportionallyDown` ist nur die
+Sicherung.
+
+**Feste Breite:** Alle Zustände liegen mittig auf derselben Leinwand (18 × 16 pt). Vorher war die
+Wellenform 3 pt breiter als das Mikrofon, und bei jedem Wechsel in die Verarbeitung rutschten
+alle Icons links daneben.
+
+**Tooltip und VoiceOver:** Beide nennen den Zustand, z. B. „Voice Transcript · Bereit“, in Ruhe
+mit dem Grund für den orangen Punkt („… · Bedienungshilfen fehlen“). Der Hotkey steht dort
+bewusst nicht, er steht im Panel auf der Taste.
 
 ### Text-Shortcuts
 
@@ -616,7 +650,7 @@ voice_transcript/
     ├── hotkey.py                 # globaler Hotkey (Carbon), Keycode-Tabelle
     ├── asr.py                    # Engine-Wahl Whisper/yap, zweistufiger Rückfall
     ├── recorder.py               # Mikrofonaufnahme (AVAudioRecorder) für Whisper
-    ├── panel.py                  # Popover-Panel am Statusitem (Linksklick)
+    ├── panel.py                  # Panel am Statusitem (Linksklick)
     ├── glossary_window.py        # Fenster „Fachbegriffe“ (Kategorien, Suche, ★, ⌘Z)
     ├── pill.py                   # Aufnahme-Pille (schwebendes HUD während des Diktats)
     ├── permissions.py            # Bedienungshilfen-Status abfragen und anfordern
@@ -708,7 +742,7 @@ Die App setzt `LANG=de_DE.UTF-8` selbst. Falls doch: System-Locale auf UTF-8 pr�
 | Spracherkennung | [Whisper large-v3-turbo](https://huggingface.co/mlx-community/whisper-large-v3-turbo) via MLX, Rückfall [yap](https://github.com/finnvoor/yap) |
 | Aufnahme | `AVAudioRecorder` (PyObjC), 16 kHz Mono |
 | LLM | [MLX](https://github.com/ml-explore/mlx) + [Gemma 4 E4B (4-bit)](https://huggingface.co/mlx-community/gemma-4-e4b-it-4bit) |
-| Menüleiste | [rumps](https://github.com/jaredks/rumps) (Menü) + `NSPopover` (Panel) |
+| Menüleiste | [rumps](https://github.com/jaredks/rumps) (Menü) + `NSPanel` (Panel) |
 | Hotkey | Carbon `RegisterEventHotKey` (via `ctypes`, ohne Berechtigung) |
 | Berechtigungs-Status | `AXIsProcessTrusted` (via `ctypes`, kein zusätzliches pyobjc-Paket) |
 | Paketmanager | [uv](https://docs.astral.sh/uv/) |

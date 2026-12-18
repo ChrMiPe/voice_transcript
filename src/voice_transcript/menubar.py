@@ -18,6 +18,7 @@ from AppKit import (
     NSFontWeightRegular,
     NSGraphicsContext,
     NSImage,
+    NSImageScaleProportionallyDown,
     NSImageSymbolConfiguration,
     NSMakeRect,
     NSRectFillUsingOperation,
@@ -139,8 +140,15 @@ def _default_mic_name():
 SYMBOLS = {"idle": "mic", "recording": "mic.fill",
            "transcribing": "waveform", "processing": "waveform"}
 COLORED_STATES = ("recording",)
-SYMBOL_POINT_SIZE = 15
+# Systemgroesse: 13 pt (Skala medium) ergibt Bilder von 16 pt Hoehe, genau wie ein
+# Symbol ohne Konfiguration. Vorher waren es 15 pt und 19 pt Hoehe, und auf dem
+# OLED-Monitor (AW3423DWF, 3440 x 1440, 1x, Leiste 30 pt) schnitt die Menueleiste
+# Kapsel und Fuss des Mikrofons ab — gemessen offscreen am echten Statusitem. Der Statusbutton skaliert
+# nicht, er schneidet; deshalb muss die Groesse von vornherein passen.
+SYMBOL_POINT_SIZE = 13
 _SYMBOL_SCALE_MEDIUM = 2  # NSImageSymbolScaleMedium
+# Platz rechts neben dem Mikrofon fuer den orangen Punkt des Achtung-Icons.
+ATTENTION_DOT_ROOM = 4
 
 
 def _symbol_image(name, colored, color=None, variable=None):
@@ -175,25 +183,69 @@ def _symbol_image(name, colored, color=None, variable=None):
     return image.imageWithSymbolConfiguration_(config)
 
 
-def _attention_image():
+def _centered(groesse, leinwand):
+    """Ursprung, der ein Bild auf der Leinwand mittig setzt — auf ganze Punkte
+    gerundet, sonst zeichnet ein 1x-Bildschirm die Kanten verschwommen."""
+    return (math.floor((leinwand[0] - groesse.width) / 2),
+            math.floor((leinwand[1] - groesse.height) / 2))
+
+
+def _on_canvas(image, leinwand, template):
+    """Setzt ein Symbol mittig auf eine Leinwand fester Groesse.
+
+    Alle Zustaende teilen dieselbe Leinwand. Vorher war das Mikrofon 15 pt breit,
+    die Wellenform und das Achtung-Icon 18 pt — bei jedem Wechsel in die
+    Verarbeitung rutschten alle Icons links daneben um 3 pt.
+    """
+    if image is None:
+        return None
+    groesse = image.size()
+    x, y = _centered(groesse, leinwand)
+
+    def zeichnen(_rect):
+        image.drawInRect_(NSMakeRect(x, y, groesse.width, groesse.height))
+        return True
+
+    try:
+        bild = NSImage.imageWithSize_flipped_drawingHandler_(leinwand, False, zeichnen)
+        bild.setTemplate_(template)
+        return bild
+    except Exception:
+        return None
+
+
+def _canvas_size(bilder, mic):
+    """Kleinste Leinwand, auf der jedes Bild und das Achtung-Icon Platz haben."""
+    vorhanden = [b for b in bilder if b is not None]
+    if not vorhanden:
+        return (0, 0)
+    breite = max(b.size().width for b in vorhanden)
+    if mic is not None:
+        breite = max(breite, mic.size().width + ATTENTION_DOT_ROOM)
+    hoehe = max(b.size().height for b in vorhanden)
+    return (math.ceil(breite), math.ceil(hoehe))
+
+
+def _attention_image(leinwand):
     """Mikrofon mit orangem Punkt: hier ist etwas zu tun.
 
     Gezeichnet statt als Vorlage: ein Template verwirft jede Farbe, der Punkt waere
     grau. Damit das Mikrofon trotzdem der Menueleiste folgt, malt der Handler es zur
     Zeichenzeit in labelColor — der Handler laeuft mit der Darstellung der Leiste.
+    Das Mikrofon steht an derselben Stelle wie in Ruhe, der Punkt oben rechts.
     """
     basis = _symbol_image("mic", False)
     if basis is None:
         return None
     gross = basis.size()
-    breite = gross.width + 3
+    x, y = _centered(gross, leinwand)
 
     def zeichnen(_rect):
-        flaeche = NSMakeRect(0, 0, gross.width, gross.height)
+        flaeche = NSMakeRect(x, y, gross.width, gross.height)
         basis.drawInRect_(flaeche)
         NSColor.labelColor().set()
         NSRectFillUsingOperation(flaeche, NSCompositingOperationSourceAtop)
-        mx, my = breite - 3.4, gross.height - 3.4
+        mx, my = leinwand[0] - 3.4, leinwand[1] - 3.4
         kontext = NSGraphicsContext.currentContext()
         kontext.setCompositingOperation_(NSCompositingOperationClear)
         NSBezierPath.bezierPathWithOvalInRect_(NSMakeRect(mx - 4, my - 4, 8, 8)).fill()
@@ -203,7 +255,7 @@ def _attention_image():
         return True
 
     try:
-        bild = NSImage.imageWithSize_flipped_drawingHandler_((breite, gross.height), False, zeichnen)
+        bild = NSImage.imageWithSize_flipped_drawingHandler_(leinwand, False, zeichnen)
         bild.setTemplate_(False)
         return bild
     except Exception:
@@ -211,26 +263,53 @@ def _attention_image():
 
 
 # Einmal beim Import aufbauen; None-Werte fallen spaeter auf die PNGs zurueck.
-SYMBOL_IMAGES = {
+_SYMBOLE = {
     state: _symbol_image(name, state in COLORED_STATES)
     for state, name in SYMBOLS.items()
 }
-
-# Animation des Icons, 12 Bilder pro Sekunde.
-ICON_FPS = 12
 # Aufnahme: das rote Mikrofon atmet (1,4 s, zwischen voll und 50 %).
-PULSE_FRAMES = [
+_PULS = [
     _symbol_image("mic.fill", True,
                   NSColor.systemRedColor().colorWithAlphaComponent_(0.75 + 0.25 * math.cos(2 * math.pi * i / 17)))
     for i in range(17)
 ]
 # Verarbeitung: die Balken der Wellenform leuchten nacheinander auf.
-WAVE_FRAMES = [_symbol_image("waveform", False, variable=v)
-               for v in (0.0, 0.25, 0.5, 0.75, 1.0, 1.0, 0.75, 0.5, 0.25)]
-for _bild in WAVE_FRAMES:
-    if _bild is not None:
-        _bild.setTemplate_(True)
-ATTENTION_IMAGE = _attention_image()
+_WELLE = [_symbol_image("waveform", False, variable=v)
+          for v in (0.0, 0.25, 0.5, 0.75, 1.0, 1.0, 0.75, 0.5, 0.25)]
+ICON_CANVAS = _canvas_size(list(_SYMBOLE.values()) + _PULS + _WELLE, _SYMBOLE.get("idle"))
+
+SYMBOL_IMAGES = {
+    state: _on_canvas(bild, ICON_CANVAS, state not in COLORED_STATES)
+    for state, bild in _SYMBOLE.items()
+}
+# Animation des Icons, 12 Bilder pro Sekunde.
+ICON_FPS = 12
+PULSE_FRAMES = [_on_canvas(b, ICON_CANVAS, False) for b in _PULS]
+WAVE_FRAMES = [_on_canvas(b, ICON_CANVAS, True) for b in _WELLE]
+ATTENTION_IMAGE = _attention_image(ICON_CANVAS)
+
+# Tooltip und VoiceOver-Text des Icons, je Zustand. Bewusst ohne Hotkey: der steht
+# im Panel auf der Diktier-Taste.
+TOOLTIP_PREFIX = "Voice Transcript"
+TOOLTIP_STATES = {
+    "idle": "Bereit",
+    "recording": "Aufnahme läuft",
+    "transcribing": "Wird erkannt …",
+    "processing": "Wird bereinigt …",
+}
+
+
+def status_tooltip(state, attention=None):
+    """„Voice Transcript · Bereit“ — in Ruhe mit dem Grund, falls etwas zu tun ist.
+
+    attention: z. B. „Bedienungshilfen fehlen“, oder None. Waehrend eines Diktats
+    zaehlt dessen Zustand, wie beim Icon.
+    """
+    if state == "idle" and attention:
+        text = attention
+    else:
+        text = TOOLTIP_STATES.get(state, TOOLTIP_STATES["idle"])
+    return f"{TOOLTIP_PREFIX} · {text}"
 
 # Wie oft die Status-Zeilen im Menü nachgezogen werden (Sekunden). Beide Checks
 # sind billig — PID-Datei lesen, Signal 0 senden, Socket-Existenz prüfen bzw.
@@ -332,7 +411,8 @@ class VoiceTranscriptApp(rumps.App):
         self._glossary_window = None
         self._icon_timer = None
         self._icon_frame = 0
-        self._attention = False
+        # Grund, warum etwas zu tun ist („Bedienungshilfen fehlen“), oder None.
+        self._attention = None
         self._mic_name = None
         self._transcribe_seconds = None
 
@@ -485,6 +565,12 @@ class VoiceTranscriptApp(rumps.App):
         _on_main(self._apply_state)
 
     def _apply_state(self):
+        if self._state == "recording" and self._panel is not None:
+            # Ein Diktat per Hotkey bei offenem Panel: zumachen, wie beim Klick auf
+            # „Diktieren“. Sonst hielte das Panel den Tastaturfokus, und das ⌘V am
+            # Ende ginge ans Panel statt ins Zielfenster. Wer es waehrend der
+            # Aufnahme oeffnet, bekommt es ohne Fokus (Panel.show).
+            self._panel.close()
         self._apply_icon()
         self.dictate_item.title = self._dictate_title()
         self._sync_elapsed_timer()
@@ -574,7 +660,38 @@ class VoiceTranscriptApp(rumps.App):
         frames = [f for f in frames if f is not None]
         return frames or [SYMBOL_IMAGES.get(self._state)]
 
+    def _status_button(self):
+        """Button des Statusitems, oder None, solange rumps es noch nicht gebaut hat."""
+        try:
+            return self._nsapp.nsstatusitem.button()
+        except AttributeError:
+            return None
+
+    def _setup_status_button(self, status_item):
+        """Einmal, sobald das Statusitem steht.
+
+        Verkleinern statt abschneiden: von Haus aus skaliert der Statusbutton gar
+        nicht (imageScaling = keine Skalierung) und schneidet ab, was nicht passt.
+        Die Icons passen mit 16 pt in jede Leiste — das hier ist die Sicherung fuer
+        eine Leiste, die doch einmal kleiner ist.
+        """
+        button = status_item.button()
+        if button is None:
+            return
+        button.setImageScaling_(NSImageScaleProportionallyDown)
+        self._apply_tooltip()
+
+    def _apply_tooltip(self):
+        button = self._status_button()
+        if button is None:
+            return
+        text = status_tooltip(self._state, self._attention)
+        button.setToolTip_(text)
+        # VoiceOver liest sonst nur „Taste“ — das Bild hat keine Beschreibung.
+        button.setAccessibilityLabel_(text)
+
     def _apply_icon(self):
+        self._apply_tooltip()
         frames = self._icon_frames()
         image = frames[0] if frames else None
         if image is None:
@@ -583,14 +700,14 @@ class VoiceTranscriptApp(rumps.App):
             return
 
         # rumps' icon-Setter laedt ausschliesslich aus Dateien, deshalb die NSImage
-        # direkt hinterlegen. setStatusBarIcon() liest genau dieses Attribut — auch
-        # initializeStatusBar() beim Launch, ein frueher Aufruf geht also nicht verloren.
+        # direkt hinterlegen. initializeStatusBar() liest dieses Attribut beim
+        # Launch, ein frueher Aufruf geht also nicht verloren. Danach direkt an den
+        # Button — rumps nimmt dafuer das veraltete NSStatusItem.setImage_.
         self._icon_frame = 0
         self._icon_nsimage = image
-        try:
-            self._nsapp.setStatusBarIcon()
-        except AttributeError:
-            pass  # noch kein Statusitem — der Launch zeichnet es selbst
+        button = self._status_button()
+        if button is not None:
+            button.setImage_(image)
 
         if len(frames) > 1 and self._icon_timer is None:
             self._icon_timer = rumps.Timer(self._icon_tick, 1.0 / ICON_FPS)
@@ -610,10 +727,9 @@ class VoiceTranscriptApp(rumps.App):
             self._stop_icon_timer()
             return
         self._icon_frame = (self._icon_frame + 1) % len(frames)
-        try:
-            self._nsapp.nsstatusitem.button().setImage_(frames[self._icon_frame])
-        except AttributeError:
-            pass
+        button = self._status_button()
+        if button is not None:
+            button.setImage_(frames[self._icon_frame])
 
     def _llm_status_title(self):
         # Symbol nur, wenn etwas zu tun ist — sonst wird die Fusszeile zum Jahrmarkt.
@@ -644,14 +760,19 @@ class VoiceTranscriptApp(rumps.App):
         self.access_status_item._menuitem.setHidden_(granted)
 
         # Oranger Punkt am Icon, wenn etwas zu tun ist — nur in Ruhe, waehrend
-        # eines Diktats zaehlt dessen Zustand.
-        achtung = (not granted) or self.llm_status_item.title.startswith("⚠")
-        if achtung != self._attention:
-            self._attention = achtung
+        # eines Diktats zaehlt dessen Zustand. Der Grund steht im Tooltip.
+        if not granted:
+            grund = "Bedienungshilfen fehlen"
+        elif self.llm_status_item.title.startswith("⚠"):
+            grund = self.llm_status_item.title.replace("⚠", "").strip()
+        else:
+            grund = None
+        if grund != self._attention:
+            self._attention = grund
             if self._state == "idle":
                 self._apply_icon()
 
-    # ─── Popover-Panel ───
+    # ─── Panel ───
 
     def _install_panel(self, _=None):
         """Haengt das Panel an das Statusitem, sobald es existiert.
@@ -665,6 +786,10 @@ class VoiceTranscriptApp(rumps.App):
             return  # rumps ist noch nicht fertig, naechster Timer-Durchlauf
 
         self._panel_timer.stop()
+        try:
+            self._setup_status_button(status_item)
+        except Exception as e:
+            log(f"Statusbutton nicht einrichtbar: {type(e).__name__}: {e}")
         try:
             button, self._panel_router = attach_panel(status_item, self._status_clicked)
             self._panel = Panel(self, button)
@@ -920,10 +1045,16 @@ class VoiceTranscriptApp(rumps.App):
             self._show_menu()
             return
         # Am Statusitem-Button aufklappen, damit es dort erscheint, wo das Panel war.
+        # Der Aufruf kehrt erst zurueck, wenn das Menue zu ist — so lange bleibt das
+        # Icon gedrueckt, wie bei jedem Menue der Leiste.
         button = self._nsapp.nsstatusitem.button()
-        untermenue.popUpMenuPositioningItem_atLocation_inView_(
-            None, (0, button.bounds().size.height + 4), button
-        )
+        button.highlight_(True)
+        try:
+            untermenue.popUpMenuPositioningItem_atLocation_inView_(
+                None, (0, button.bounds().size.height + 4), button
+            )
+        finally:
+            button.highlight_(False)
 
     def unload_models(self, _):
         """Gibt den Speicher der Modelle frei — im Hintergrund.

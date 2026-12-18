@@ -1,4 +1,4 @@
-"""Popover-Panel am Menüleisten-Icon.
+"""Panel am Menüleisten-Icon.
 
 Entwurf: Claude Design, Canvas „Voice Transcript Design“, Zeichenfläche „Panel“.
 
@@ -26,6 +26,11 @@ Entscheidungen:
   ersetzt die Warnung den Text und ein Klick oeffnet die Systemeinstellungen.
 - Gezeichnete Views sind fuer VoiceOver unsichtbar, deshalb melden Taste und Zeilen
   sich ausdruecklich als Knopf mit Beschriftung.
+- Ein eigenes NSPanel statt NSPopover, wie das Kontrollzentrum: ohne Pfeil direkt
+  unter der Leiste, halbtransparent, mit kurzem Fade. Vor allem aber
+  NonactivatingPanel: die App, in der man schreibt, bleibt aktiv. Das Popover
+  brauchte activateIgnoringOtherApps_ und nahm ihr den Fokus — „Diktieren“ aus dem
+  Panel schrieb dann nur richtig, wenn macOS den Fokus zuruecklegte.
 """
 import math
 from collections import deque
@@ -33,13 +38,20 @@ from collections import deque
 import objc
 from AppKit import (
     NSAccessibilityButtonRole,
+    NSAnimationContext,
     NSApp,
+    NSAppearance,
     NSAppearanceNameAqua,
     NSAppearanceNameDarkAqua,
+    NSBackingStoreBuffered,
     NSBezierPath,
     NSButton,
     NSColor,
+    NSEvent,
+    NSEventMaskLeftMouseDown,
     NSEventMaskLeftMouseUp,
+    NSEventMaskOtherMouseDown,
+    NSEventMaskRightMouseDown,
     NSEventMaskRightMouseUp,
     NSEventModifierFlagControl,
     NSEventTypeRightMouseUp,
@@ -54,19 +66,26 @@ from AppKit import (
     NSLineBreakByTruncatingTail,
     NSLineBreakByWordWrapping,
     NSMakeRect,
-    NSMaxYEdge,
     NSMutableParagraphStyle,
     NSNoBorder,
+    NSPanel,
     NSParagraphStyleAttributeName,
-    NSPopover,
-    NSPopoverBehaviorTransient,
+    NSScreen,
     NSScrollView,
-    NSTrackingActiveInActiveApp,
+    NSStatusWindowLevel,
+    NSTrackingActiveAlways,
     NSTrackingArea,
     NSTrackingInVisibleRect,
     NSTrackingMouseEnteredAndExited,
     NSView,
     NSViewController,
+    NSVisualEffectView,
+    NSWindowCollectionBehaviorCanJoinAllSpaces,
+    NSWindowCollectionBehaviorFullScreenAuxiliary,
+    NSWindowCollectionBehaviorIgnoresCycle,
+    NSWindowCollectionBehaviorTransient,
+    NSWindowStyleMaskBorderless,
+    NSWindowStyleMaskNonactivatingPanel,
 )
 from Foundation import (
     NSAttributedString,
@@ -106,6 +125,19 @@ COPY_TEXT = "Kopieren"
 
 LEVEL_BARS = 18
 ANIM_FPS = 30
+
+# ─── Fenster ───
+PANEL_GAP = 5        # Abstand zur Unterkante der Menueleiste
+PANEL_MARGIN = 8     # Mindestabstand zum Bildschirmrand
+PANEL_RADIUS = 16
+FADE_IN = 0.12
+FADE_OUT = 0.1
+_VE_MATERIAL_MENU = 5    # NSVisualEffectMaterialMenu: so durchscheinend wie Systemmenues
+_VE_BEHIND_WINDOW = 0    # NSVisualEffectBlendingModeBehindWindow
+_VE_ACTIVE = 1           # NSVisualEffectStateActive — auch wenn die App nicht aktiv ist
+_KEY_ESCAPE = 53
+# So lange nach dem Schliessen oeffnet ein Klick aufs Icon das Panel nicht wieder.
+REOPEN_GUARD = 0.25
 
 TINTED_STATES = ("recording",)
 # Waehrend dieser Zustaende arbeitet die App und die Taste ist kein Klickziel.
@@ -439,7 +471,7 @@ class _Row(NSView):
         return False
 
     def acceptsFirstMouse_(self, _event):
-        # Im Popover soll der erste Klick schon kopieren und nicht bloss aktivieren.
+        # Im Panel soll der erste Klick schon kopieren und nicht bloss aktivieren.
         return True
 
     def mouseDown_(self, _event):
@@ -469,7 +501,9 @@ class _Row(NSView):
         self.addTrackingArea_(
             NSTrackingArea.alloc().initWithRect_options_owner_userInfo_(
                 self.bounds(),
-                NSTrackingMouseEnteredAndExited | NSTrackingActiveInActiveApp
+                # Always statt InActiveApp: das Panel aktiviert die App nicht
+                # mehr, mit InActiveApp bliebe der Hover aus.
+                NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways
                 | NSTrackingInVisibleRect,
                 self, None,
             )
@@ -643,7 +677,7 @@ class _Footer(NSView):
 # ─────────────────────────── Panel-Inhalt ───────────────────────────
 
 class PanelController(NSViewController):
-    """Inhalt des Popovers. Instanzieren ueber make_controller()."""
+    """Inhalt des Panels. Instanzieren ueber make_controller()."""
 
     @objc.python_method
     def _build(self):
@@ -822,7 +856,7 @@ def attach(status_item, on_click):
     """
     button = status_item.button()
     if button is None:
-        raise RuntimeError("Statusitem hat keine button() — Popover nicht moeglich")
+        raise RuntimeError("Statusitem hat keine button() — Panel nicht moeglich")
 
     router = make_router(on_click)
     status_item.setMenu_(None)
@@ -832,8 +866,129 @@ def attach(status_item, on_click):
     return button, router
 
 
+# ─────────────────────────── Fenster ───────────────────────────
+
+def panel_frame(icon_rect, visible_frame, size, gap=PANEL_GAP, margin=PANEL_MARGIN):
+    """Rahmen des Panels als (x, y, w, h) in Bildschirmkoordinaten.
+
+    Mittig unter dem Icon und nie ueber den Rand des sichtbaren Bereichs hinaus —
+    ein Icon ganz rechts in der Leiste schiebt das Panel nach links.
+
+    icon_rect: Rahmen des Statusfensters, visible_frame: sichtbarer Bereich seines
+    Bildschirms, beide (x, y, w, h) mit Ursprung unten links wie bei AppKit.
+    Oben richtet es sich nach der tieferen der beiden Kanten: das Statusfenster ist
+    auf Bildschirmen ohne Notch hoeher als die Leiste und ragt unten 2 pt heraus
+    (gemessen: 34 pt Fenster, 30 pt Leiste), bei ausgeblendeter Leiste reicht der
+    sichtbare Bereich dagegen bis an den oberen Rand.
+    """
+    ix, iy, iw, _ih = icon_rect
+    vx, vy, vw, vh = visible_frame
+    w, h = size
+    x = ix + iw / 2 - w / 2
+    x = max(vx + margin, min(x, vx + vw - margin - w))
+    oben = min(iy, vy + vh) - gap
+    y = max(vy + margin, oben - h)
+    return (round(x), round(y), w, h)
+
+
+def _rect_tuple(rect):
+    return (rect.origin.x, rect.origin.y, rect.size.width, rect.size.height)
+
+
+class _PanelWindow(NSPanel):
+    """Randloses Panel, das Tasten bekommt, ohne die App zu aktivieren.
+
+    Randlose Fenster werden von Haus aus nie Key — ohne die Ueberschreibung
+    kaeme Esc nicht an.
+    """
+
+    def canBecomeKeyWindow(self):
+        return True
+
+    def canBecomeMainWindow(self):
+        return False
+
+    def keyDown_(self, event):
+        if event.keyCode() == _KEY_ESCAPE:
+            self._zu()
+            return
+        objc.super(_PanelWindow, self).keyDown_(event)
+
+    def cancelOperation_(self, _sender):
+        self._zu()
+
+    def resignKeyWindow(self):
+        # Ein Klick in ein anderes Fenster nimmt dem Panel den Fokus — dann zu,
+        # wie ein Menue.
+        objc.super(_PanelWindow, self).resignKeyWindow()
+        self._zu()
+
+    @objc.python_method
+    def _zu(self):
+        owner = getattr(self, "owner", None)
+        if owner is not None:
+            owner.close()
+
+
+class _Rim(NSView):
+    """Haarlinie am Rand, wie bei Systemmenues — ohne sie verschwimmt die Kante im
+    Dunkeln mit dem Hintergrund. Klicks gehen durch."""
+
+    def hitTest_(self, _punkt):
+        return None
+
+    def drawRect_(self, _rect):
+        if _is_dark(self.effectiveAppearance()):
+            NSColor.colorWithSRGBRed_green_blue_alpha_(1.0, 1.0, 1.0, 0.16).set()
+        else:
+            NSColor.colorWithSRGBRed_green_blue_alpha_(0.0, 0.0, 0.0, 0.10).set()
+        b = self.bounds()
+        rand = _round_rect(0.5, 0.5, b.size.width - 1, b.size.height - 1, PANEL_RADIUS - 0.5)
+        rand.setLineWidth_(1.0)
+        rand.stroke()
+
+
+def make_panel_window(content_view):
+    """Baut das Fenster um den Inhalt: unscharfer Hintergrund, runde Ecken, Rand."""
+    rect = NSMakeRect(0, 0, WIDTH, HEIGHT)
+    w = _PanelWindow.alloc().initWithContentRect_styleMask_backing_defer_(
+        rect, NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel,
+        NSBackingStoreBuffered, False,
+    )
+    w.owner = None
+    w.setLevel_(NSStatusWindowLevel)
+    w.setOpaque_(False)
+    w.setBackgroundColor_(NSColor.clearColor())
+    w.setHasShadow_(True)
+    # Panels verschwinden sonst, sobald die App inaktiv ist — und das ist sie hier
+    # immer.
+    w.setHidesOnDeactivate_(False)
+    w.setReleasedWhenClosed_(False)
+    w.setBecomesKeyOnlyIfNeeded_(False)
+    w.setCollectionBehavior_(
+        NSWindowCollectionBehaviorCanJoinAllSpaces
+        | NSWindowCollectionBehaviorFullScreenAuxiliary
+        | NSWindowCollectionBehaviorTransient
+        | NSWindowCollectionBehaviorIgnoresCycle
+    )
+
+    effect = NSVisualEffectView.alloc().initWithFrame_(rect)
+    effect.setMaterial_(_VE_MATERIAL_MENU)
+    effect.setBlendingMode_(_VE_BEHIND_WINDOW)
+    effect.setState_(_VE_ACTIVE)
+    effect.setWantsLayer_(True)
+    effect.layer().setCornerRadius_(PANEL_RADIUS)
+    effect.layer().setMasksToBounds_(True)
+
+    content_view.setFrame_(rect)
+    effect.addSubview_(content_view)
+    effect.addSubview_(_Rim.alloc().initWithFrame_(rect))
+    w.setContentView_(effect)
+    return w
+
+
 class Panel:
-    """Haelt Popover und Controller und regelt das Auf und Zu."""
+    """Haelt Fenster und Controller und regelt das Auf und Zu."""
 
     def __init__(self, delegate, button):
         import time
@@ -841,44 +996,151 @@ class Panel:
         self._time = time
         self._t0 = time.monotonic()
         self._anim_timer = None
+        self._open = False
+        # Zaehlt jedes Oeffnen. Ein Ausblenden, das nach einem erneuten Oeffnen
+        # fertig wird, darf das Fenster nicht mehr wegnehmen.
+        self._generation = 0
+        self._click_monitor = None
+        self._closed_at = 0.0
         self.delegate = delegate
         self.button = button
         self.controller = make_controller(delegate)
         self.controller.owner = self
-        self.popover = NSPopover.alloc().init()
-        self.popover.setContentViewController_(self.controller)
-        self.popover.setContentSize_((WIDTH, HEIGHT))
-        # Transient: ein Klick daneben schliesst das Panel, wie beim Menue.
-        self.popover.setBehavior_(NSPopoverBehaviorTransient)
+        self.window = make_panel_window(self.controller.view())
+        self.window.owner = self
 
     @property
     def is_open(self):
-        return bool(self.popover.isShown())
+        return self._open
 
     def show(self):
         """Oeffnet das Panel. Rueckgabe: True, wenn es tatsaechlich sichtbar ist —
         sonst weicht der Aufrufer aufs Menue aus (bei schlafendem Display etwa
-        bleibt isShown() False, ohne dass ein Fehler kommt)."""
+        bleibt das Fenster unsichtbar, ohne dass ein Fehler kommt)."""
         try:
+            self._sync_appearance()
             self.controller.refresh()
-            # Als LSUIElement muss die App sich aktivieren, sonst schliesst sich das
-            # Popover teils sofort wieder.
-            NSApp.activateIgnoringOtherApps_(True)
-            self.popover.showRelativeToRect_ofView_preferredEdge_(
-                self.button.bounds(), self.button, NSMaxYEdge)
+            self._place()
+            self._open = True
+            self._generation += 1
+            w = self.window
+            w.setIgnoresMouseEvents_(False)
+            w.setAlphaValue_(0.0)
+            if self.delegate.panel_state() == "idle":
+                # Key fuer Esc. Die App wird dabei nicht aktiv (NonactivatingPanel).
+                w.makeKeyAndOrderFront_(None)
+            else:
+                # Waehrend eines Diktats nicht Key werden: Tasten gingen sonst ans
+                # Panel, auch das ⌘V, mit dem der fertige Text eingefuegt wird.
+                w.orderFrontRegardless()
+            w.invalidateShadow()
+            self.button.highlight_(True)
+            self._watch_clicks()
+            self._animate_alpha(1.0, FADE_IN)
         except Exception as e:
             log(f"Panel liess sich nicht oeffnen: {type(e).__name__}: {e}")
+            self._reset()
+            return False
+        if not self.window.isVisible():
+            self._reset()
             return False
         self._sync_animation()
-        return self.is_open
+        return True
 
     def close(self):
+        if not self._open:
+            return
+        self._reset()
+        self._closed_at = self._time.monotonic()
+        generation = self._generation
+
+        def fertig():
+            if not self._open and self._generation == generation:
+                self.window.orderOut_(None)
+
+        self._animate_alpha(0.0, FADE_OUT, fertig)
+
+    def _reset(self):
+        """Alles, was zum Offensein gehoert, zuruecknehmen — ausser dem Fenster
+        selbst, das blendet close() aus."""
+        self._open = False
         self._stop_animation()
-        self.popover.performClose_(None)
+        self._unwatch_clicks()
+        self.window.setIgnoresMouseEvents_(True)
+        try:
+            self.button.highlight_(False)
+        except Exception:
+            pass
+
+    def _sync_appearance(self):
+        """Den Inhalt in normaler Hell- oder Dunkel-Darstellung zeichnen.
+
+        Unter einer NSVisualEffectView erbt er sonst die Vibrancy-Darstellung, und
+        secondaryLabelColor wird dort fuer eine Mischung mit dem Hintergrund
+        aufgeloest, die selbst gezeichnete Views nicht machen — gemessen stand die
+        Fusszeile dunkelgrau auf grau. Bei jedem Oeffnen neu, damit ein Wechsel
+        zwischen Hell und Dunkel ankommt.
+        """
+        name = NSAppearanceNameDarkAqua if _is_dark(NSApp.effectiveAppearance()) else NSAppearanceNameAqua
+        self.controller.view().setAppearance_(NSAppearance.appearanceNamed_(name))
+
+    def _place(self):
+        """Mittig unter dem Icon, auf dem Bildschirm, auf dem es geklickt wurde.
+
+        Das Statusfenster wandert mit dem Zeiger in die Leiste des jeweiligen
+        Bildschirms (gemessen mit zwei Monitoren) — sein Bildschirm ist also der,
+        auf dem geklickt wurde.
+        """
+        fenster = self.button.window()
+        screen = fenster.screen() or NSScreen.mainScreen()
+        x, y, w, h = panel_frame(
+            _rect_tuple(fenster.frame()), _rect_tuple(screen.visibleFrame()), (WIDTH, HEIGHT))
+        self.window.setFrame_display_(NSMakeRect(x, y, w, h), True)
+
+    def _animate_alpha(self, ziel, dauer, fertig=None):
+        """Blendet auf `ziel`. Die Bloecke muessen None zurueckgeben — wie bei der
+        Pille lehnt PyObjC sonst ab („expecting void return value“)."""
+        def gruppe(ctx):
+            ctx.setDuration_(dauer)
+            self.window.animator().setAlphaValue_(ziel)
+
+        def danach():
+            if fertig is not None:
+                fertig()
+
+        NSAnimationContext.runAnimationGroup_completionHandler_(gruppe, danach)
+
+    def _watch_clicks(self):
+        """Klicks in andere Apps oder deren Menues schliessen das Panel.
+
+        Ein Klick in ein anderes Fenster nimmt dem Panel zwar den Fokus
+        (resignKeyWindow) — ein Klick in die Menueleiste einer anderen App aber
+        nicht, und waehrend eines Diktats ist das Panel gar nicht Key. Ein globaler
+        Monitor fuer Mausklicks braucht keine zusaetzliche Berechtigung.
+        """
+        if self._click_monitor is not None:
+            return
+
+        def klick(_event):
+            self.close()
+
+        self._click_monitor = NSEvent.addGlobalMonitorForEventsMatchingMask_handler_(
+            NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown,
+            klick,
+        )
+
+    def _unwatch_clicks(self):
+        if self._click_monitor is not None:
+            NSEvent.removeMonitor_(self._click_monitor)
+            self._click_monitor = None
 
     def toggle(self):
         if self.is_open:
             self.close()
+            return True
+        if self._time.monotonic() - self._closed_at < REOPEN_GUARD:
+            # Gerade erst zugegangen — vermutlich durch genau diesen Klick aufs
+            # Icon (Fokusverlust beim Mausdruck). Nicht gleich wieder oeffnen.
             return True
         return self.show()
 
